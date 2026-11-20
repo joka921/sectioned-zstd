@@ -1,0 +1,7 @@
+---
+BasedOnStyle: Google
+DerivePointerAlignment: false
+PointerAlignment: Left
+LineEnding: LF
+InsertNewlineAtEOF: true
+...

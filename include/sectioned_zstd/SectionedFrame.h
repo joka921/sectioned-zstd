@@ -1,0 +1,247 @@
+// Copyright 2026 The sectioned-zstd Authors, in particular:
+//
+// 2026 Johannes Kalmbach <kalmbach@cs.uni-freiburg.de>, UFR
+//
+// UFR = University of Freiburg, Chair of Algorithms and Data Structures
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef SECTIONED_ZSTD_SECTIONEDFRAME_H
+#define SECTIONED_ZSTD_SECTIONEDFRAME_H
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "sectioned_zstd/Buffer.h"
+#include "sectioned_zstd/ContentHash.h"
+#include "sectioned_zstd/Expected.h"
+#include "sectioned_zstd/Span.h"
+
+// A SECTIONED ZSTD FRAME is an ordinary ZSTD frame (which every ZSTD
+// decompressor reads) whose content is divided into SECTIONS, followed by a
+// skippable frame (which every ZSTD decompressor ignores) with a
+// `SectionIndex`:
+//
+//   ┌────────┬────────────────┬────────────────┬─────┬──────────────────────┐
+//   │ frame  │ unit 0         │ unit 1         │ ... │ skippable frame with │
+//   │ header │ (sections 0,1) │ (section 2)    │     │ the `SectionIndex`   │
+//   └────────┴────────────────┴────────────────┴─────┴──────────────────────┘
+//
+// The sections are chosen by the writer, typically along the natural parts of
+// the data. Their compressed blocks form INDEPENDENT UNITS (see
+// `IndependentUnit.h`): each unit can be decompressed on its own, and the
+// compressed blocks of a unit can be copied verbatim into another sectioned
+// frame. Ideally, each section is a unit of its own. A section is merged with
+// the following section(s) into one unit if its compression cannot end in the
+// start state of the decoder, which depends on the data near its end (see
+// `IndependentUnit.h` and "Limitations" in `README.md`; short, empty, and
+// random sections are stored uncompressed instead, and are always units of
+// their own). The index stores the size and the SHA-256 hash of the content of
+// each section, so it can be determined without decompression whether a unit
+// of one frame can be reused for another frame with partially the same
+// content. The file format is described in `docs/format.md`.
+//
+// Everything only uses the stable API of ZSTD that exists in all supported
+// versions. Nothing throws for invalid input or if ZSTD fails; errors are
+// reported via `Expected` (see `Expected.h`).
+namespace sectioned_zstd {
+
+// A section of a sectioned frame (see above).
+struct SectionInfo {
+  // The size of the (decompressed) content of the section.
+  uint64_t size_ = 0;
+  // The SHA-256 hash of the content of the section (see `ContentHash.h`).
+  ContentHash hash_{};
+
+  bool operator==(const SectionInfo& other) const {
+    return size_ == other.size_ && hash_ == other.hash_;
+  }
+  bool operator!=(const SectionInfo& other) const { return !(*this == other); }
+};
+
+// An independent unit of a sectioned frame (see above).
+struct UnitInfo {
+  // The number of sections of the unit. The units consist of consecutive
+  // sections, in order.
+  uint64_t numSections_ = 0;
+  // The size of the compressed blocks of the unit. The blocks of the units
+  // follow each other directly after the frame header.
+  uint64_t compressedSize_ = 0;
+  // True iff the decoder is in the start state after the unit, so that any
+  // unit may follow it (see `IndependentUnit.h`). This can only be false
+  // for the last unit of a frame (if its content does not allow it).
+  bool endsInStartState_ = false;
+};
+
+// The index of a sectioned frame.
+struct SectionIndex {
+  // All sections of the frame, in the order of their content.
+  std::vector<SectionInfo> sections_;
+  // All units of the frame, in order. Each unit consists of the next
+  // `numSections_` sections.
+  std::vector<UnitInfo> units_;
+  // The ZSTD compression level with which the units that were not copied from
+  // another frame were compressed. A diff uses it to compress the sections of
+  // the target that it does not copy, such that the result is the target byte
+  // for byte (see `SectionedDiff.h`).
+  int compressionLevel_ = 0;
+};
+
+// A view of a sectioned frame together with its parsed and validated index.
+class SectionedFrame {
+ private:
+  ConstBytes compressed_;
+  SectionIndex index_;
+  // The decompressed offset at which each section begins, followed by the
+  // total size of the content.
+  std::vector<uint64_t> sectionBegins_;
+  // The offset in `compressed_` at which the blocks of each unit begin,
+  // followed by the end of the blocks of the last unit.
+  std::vector<uint64_t> unitBegins_;
+  // The index of the first section of each unit, followed by the number of
+  // sections.
+  std::vector<size_t> unitFirstSections_;
+  // The offset of the header of the last block of each unit (relative to the
+  // start of the unit).
+  std::vector<size_t> unitLastBlockHeaders_;
+
+ public:
+  // Parse the index of the sectioned frame `compressed` (which must stay
+  // valid as long as the result is used) and check that it is consistent with
+  // the frame. Return an error if `compressed` is not a valid sectioned frame
+  // (for example, an ordinary ZSTD frame without an index).
+  static Expected<SectionedFrame> read(ConstBytes compressed);
+
+  const SectionIndex& index() const { return index_; }
+  size_t numSections() const { return index_.sections_.size(); }
+  size_t numUnits() const { return index_.units_.size(); }
+  const SectionInfo& section(size_t i) const { return index_.sections_.at(i); }
+  const UnitInfo& unit(size_t u) const { return index_.units_.at(u); }
+
+  // The decompressed offset of section `i` (or the total size of the content
+  // for `i == numSections()`).
+  uint64_t sectionBegin(size_t i) const { return sectionBegins_.at(i); }
+
+  // The index of the first section of unit `u` (or `numSections()` for
+  // `u == numUnits()`).
+  size_t firstSectionOfUnit(size_t u) const { return unitFirstSections_.at(u); }
+
+  // The index of the unit that contains section `i`. Return an error if there
+  // is no section `i`.
+  Expected<size_t> unitOfSection(size_t i) const;
+
+  // The compressed blocks of unit `u` (with the last-block flag as it is in the
+  // frame), and the offset of the header of its last block within them.
+  ConstBytes unitBlocks(size_t u) const;
+  size_t unitLastBlockHeader(size_t u) const {
+    return unitLastBlockHeaders_.at(u);
+  }
+
+  // Decompress unit `u` (only that unit). Return an error if its blocks are
+  // corrupted.
+  Expected<UninitializedBuffer> decompressUnit(size_t u) const;
+
+  // Decompress section `i` (only the unit that contains it, see
+  // `unitOfSection`). Return an error if there is no section `i` or if its unit
+  // is corrupted.
+  Expected<UninitializedBuffer> decompressSection(size_t i) const;
+};
+
+// Decompress `compressed`, which has to consist of a single ZSTD frame that
+// stores its content size (for example, a sectioned frame, or a frame written
+// by `ZSTD_compress`), optionally followed by skippable frames. This is what
+// every reader of a sectioned frame can do, with every version of ZSTD (the
+// index is not needed). Return an error if the data is corrupted or if its
+// content size is larger than `maxContentSize`.
+Expected<UninitializedBuffer> decompressAll(
+    ConstBytes compressed, uint64_t maxContentSize = UINT64_MAX);
+
+// Build a sectioned frame section by section, either from the content of a
+// section (which is compressed) or by copying a unit of another sectioned
+// frame (which is not decompressed).
+class SectionedFrameBuilder {
+ private:
+  int compressionLevel_;
+  // The frame header (whose content size is written by `finish`), followed by
+  // the blocks of the units so far.
+  std::vector<char> frame_;
+  SectionIndex index_;
+  uint64_t contentSize_ = 0;
+  // The offset in `frame_` of the header of the last block so far.
+  std::optional<size_t> lastBlockHeader_;
+  // False after a unit was copied that does not end in the start state.
+  bool canAppend_ = true;
+  // The sections that were added, but are not compressed yet: The most recent
+  // section is only compressed when the next section is added (or by
+  // `finish`), because only the last unit of a frame may fail to end in the
+  // start state. If a unit cannot end in the start state, the following
+  // sections are added to the same unit.
+  std::vector<ConstBytes> pendingParts_;
+  std::vector<SectionInfo> pendingSections_;
+  // The storage for the pending parts that are owned by the builder (see
+  // `copyUnit`).
+  std::vector<UninitializedBuffer> ownedParts_;
+
+ public:
+  // The fresh units are compressed with the given ZSTD `compressionLevel`.
+  explicit SectionedFrameBuilder(int compressionLevel);
+
+  // Append a section with the given `content`, which has to stay valid until
+  // `finish` is called. If the `hash` of the content is known, it can be
+  // passed to avoid computing it again. Return an error if nothing can be
+  // appended anymore (see `copyUnit`), or if ZSTD fails to compress.
+  Expected<void> addSection(ConstBytes content,
+                            std::optional<ContentHash> hash = std::nullopt);
+
+  // Passing a temporary would leave the builder with a dangling view of the
+  // content (see above), so this is a compile-time error for the common cases.
+  Expected<void> addSection(std::vector<char>&& content,
+                            std::optional<ContentHash> hash = std::nullopt) =
+      delete;
+  Expected<void> addSection(UninitializedBuffer&& content,
+                            std::optional<ContentHash> hash = std::nullopt) =
+      delete;
+
+  // Append the sections of unit `u` of the `base` frame by copying its
+  // compressed blocks. If that unit does not end in the start state, then
+  // nothing can be appended afterwards. In the rare case that the previous
+  // section cannot end in the start state, the unit is decompressed instead and
+  // added to the unit of the previous section. Return an error if nothing can
+  // be appended anymore, if that decompression fails, or if ZSTD fails to
+  // compress.
+  Expected<void> copyUnit(const SectionedFrame& base, size_t u);
+
+  // Return the complete sectioned frame, or an error if ZSTD fails to compress.
+  Expected<std::vector<char>> finish() &&;
+
+ private:
+  // Compress the pending sections as one unit that ends in the start state.
+  // If that is not possible, then nothing happens and false is returned,
+  // unless `isLast` is true, in which case the unit is compressed regularly.
+  // Return an error if ZSTD fails to compress.
+  Expected<bool> tryToCompressPending(bool isLast);
+
+  // Append the `blocks` of a unit, the header of whose last block is at
+  // `lastBlockHeader`, with the given `info` and `sections`.
+  void appendUnit(ConstBytes blocks, size_t lastBlockHeader, UnitInfo info,
+                  Span<const SectionInfo> sections);
+};
+
+// Compress `data` as a sectioned frame with the ZSTD `compressionLevel`. The
+// sections have the given `sectionSizes`, whose sum must be `data.size()`. If a
+// `reusableBase` frame is given, then each of its units whose sections have the
+// same content as consecutive sections of `data` is copied instead of
+// compressing these sections again (a unit that does not end in the start
+// state only at the end of the new frame). The result is deterministic for the
+// same version of ZSTD, and copying a unit yields the same result as
+// compressing it again. Return an error if the `sectionSizes` do not add up to
+// `data.size()`, or if ZSTD fails to compress.
+Expected<std::vector<char>> compressSectioned(
+    ConstBytes data, Span<const uint64_t> sectionSizes, int compressionLevel,
+    const SectionedFrame* reusableBase = nullptr);
+
+}  // namespace sectioned_zstd
+
+#endif  // SECTIONED_ZSTD_SECTIONEDFRAME_H
