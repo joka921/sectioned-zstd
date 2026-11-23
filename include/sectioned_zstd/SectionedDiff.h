@@ -20,23 +20,29 @@
 // A SECTIONED DIFF turns a sectioned frame `base` into a sectioned frame
 // `target` (see `SectionedFrame.h`) section by section:
 //
-//   base:    [ section 0 ][ section 1  ][ section 2  ]
-//                │ copy        │ patch        │ patch
-//   target:  [ section 0 ][ section 1' ][ section 2' ][ section 3 ]
-//                                                         │ patch (no
-//                                                         reference)
+//   base:    [ A ][ B  ][ C  ][ D ][ E ]
+//              │ copy  ╲    ╱       │ copy
+//              │      patch 0       │
+//   target:  [ A ][ B' ][ X ][ C' ][ E ][ F ]
+//                                        │ patch 1 (no reference)
 //
 // Each section of the `target` is either a COPY of a section of the `base`
-// with the same content (size and SHA-256 hash), or a PATCH: the content of
-// the section, compressed with ZSTD relative to the section of the `base` at
-// the same position as a reference (see `PatchFrom.h`), or without a reference
-// if the base has no section at that position.
+// with the same content (size and SHA-256 hash), or a part of a PATCH: the
+// content of one or more consecutive changed sections, compressed with ZSTD
+// relative to a range of sections of the base as a reference (see
+// `PatchFrom.h`), namely the sections between the copies before and after
+// the changed sections. With automatic sections (see `Chunking.h`), an edit
+// of the data typically changes one or two sections, and the boundaries of
+// all other sections stay the same, so the diff of a few edits is a few small
+// patches and copies of everything else.
 //
 // When the diff is applied (`applyDiff`), the copied sections are neither
 // decompressed nor compressed again: the compressed blocks of their units are
 // copied from the `base` to the result. Only the base sections that are
 // references of patches are decompressed (only their units), and only the
-// patched sections are compressed. The identity of the base and the
+// patched sections are compressed. (A copied section whose unit in the base
+// also contains other sections that are not copied along with it is
+// decompressed and compressed again.) The identity of the base and the
 // correctness of the result are verified via the hashes of the sections: the
 // hashes of the copied sections are compared with the hashes in the index of
 // the base, and the patched sections are hashed after they are decompressed.
@@ -58,11 +64,40 @@ constexpr int defaultPatchCompressionLevel = 19;
 // sectioned diff (the rest is not validated).
 bool isSectionedDiff(ConstBytes diff);
 
+// The options of `computeDiff`.
+struct DiffOptions {
+  // The ZSTD compression level of the patches.
+  int patchCompressionLevel_ = defaultPatchCompressionLevel;
+  // A patch contains consecutive changed sections of the target with at most
+  // this many bytes (or a single larger section).
+  uint64_t maxPatchSize_ = uint64_t{16} << 20;
+  // The reference of a patch is at most this large (unless the sections of
+  // the base that correspond to a single section of the target are larger).
+  // The memory that is needed to compute or apply a patch, and the window size
+  // of the patch, are proportional to the size of the patch plus the size of
+  // its reference.
+  uint64_t maxReferenceSize_ = uint64_t{64} << 20;
+};
+
 // Compute the diff that turns the sectioned frame `compressedBase` into the
-// sectioned frame `compressedTarget`. The patches are compressed with the
-// `patchCompressionLevel`. Return an error if one of the frames is not a valid
-// sectioned frame, or if ZSTD fails. This decompresses both frames completely,
-// so it is much more expensive than applying the diff.
+// sectioned frame `compressedTarget` (see above). The sections of the target
+// that also occur in the base are copies, all others are patches: each run of
+// consecutive changed sections is split into patches of at most
+// `options.maxPatchSize_` bytes, whose reference is the sections of the base
+// between the copies before and after the run (where the content of the run
+// most likely comes from): the corresponding sections if this gap has as many
+// sections as the run, otherwise the whole gap, or if it is larger than
+// `options.maxReferenceSize_`, the part of it at the same relative position.
+// Return an error if one of the frames is not a valid sectioned frame, or if
+// ZSTD fails. This decompresses the patched sections of the target and their
+// references in the base, and compresses the patches at a high level, so it is
+// much more expensive than applying the diff.
+Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
+                                        ConstBytes compressedTarget,
+                                        const DiffOptions& options);
+
+// Same as above, with the default options and the given
+// `patchCompressionLevel`.
 Expected<std::vector<char>> computeDiff(
     ConstBytes compressedBase, ConstBytes compressedTarget,
     int patchCompressionLevel = defaultPatchCompressionLevel);
@@ -88,7 +123,8 @@ struct DiffSummary {
   uint64_t numCopiedSections_ = 0;
   // The (decompressed) size of the copied sections.
   uint64_t copiedBytes_ = 0;
-  // The total size of the patches.
+  // The number of patches, and their total size.
+  uint64_t numPatches_ = 0;
   uint64_t patchBytes_ = 0;
 
   // Return a one-line human-readable description.

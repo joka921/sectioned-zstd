@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -90,15 +91,31 @@ void insertAndErase(std::vector<uint64_t>& values, size_t count,
 }
 
 // The producer: compresses each version of the blob as a sectioned frame (one
-// section per section of the blob), reusing the compressed units of the
-// previous version, and computes the diff to the previous version.
+// section per section of the blob, or automatic sections within these
+// sections), reusing the compressed units of the previous version, and
+// computes the diff to the previous version.
 class Producer {
  private:
   Bytes current_;
+  std::optional<ChunkingOptions> automaticSections_;
 
  public:
   // The compression level of the blob.
   static constexpr int level = 3;
+
+  Producer() = default;
+  explicit Producer(ChunkingOptions automaticSections)
+      : automaticSections_{automaticSections} {}
+
+  // Compress the `content` with the `sections` (see above).
+  Expected<Bytes> compressBlob(const Bytes& content, const Sizes& sections,
+                               const SectionedFrame* previous) const {
+    if (automaticSections_.has_value()) {
+      return compressWithAutomaticSections(content, automaticSections_.value(),
+                                           level, previous, sections);
+    }
+    return compressSectioned(content, sections, level, previous);
+  }
 
   // Publish the `version` and return the compressed blob and the diff from
   // the previous version (empty for the first version).
@@ -109,13 +126,13 @@ class Producer {
     if (!current_.empty()) {
       previous = SectionedFrame::read(current_).value();
     }
-    auto compressed = compressSectioned(content, sizesOf(sections), level,
-                                        previous ? &previous.value() : nullptr);
+    auto compressed = compressBlob(content, sizesOf(sections),
+                                   previous ? &previous.value() : nullptr);
     EXPECT_TRUE(hasValue(compressed));
     // Reusing the units of the previous version gives the same result as
     // compressing from scratch.
     EXPECT_EQ(compressed.value(),
-              compressSectioned(content, sizesOf(sections), level).value());
+              compressBlob(content, sizesOf(sections), nullptr).value());
     Bytes diff;
     if (!current_.empty()) {
       auto computed = computeDiff(current_, compressed.value());
@@ -135,7 +152,10 @@ void expectValidBlob(const Bytes& blob, const Version& version) {
   EXPECT_EQ(plainDecompress(blob), concat(sections));
   auto frame = SectionedFrame::read(blob);
   ASSERT_TRUE(hasValue(frame));
-  ASSERT_EQ(frame->numSections(), sections.size());
+  if (frame->numSections() != sections.size()) {
+    // Automatic sections, whose content is checked above.
+    return;
+  }
   for (size_t i = 0; i < sections.size(); ++i) {
     auto section = frame->decompressSection(i);
     ASSERT_TRUE(hasValue(section));
@@ -198,6 +218,56 @@ TEST(EndToEnd, weeklyUpdates) {
   // Week 6: the new section is removed again.
   version.extra_.clear();
   step(3);
+}
+
+// The same use case with automatic sections within the natural sections of the
+// blob: a change of the payload or the dictionary only patches the automatic
+// sections around the changes, and all other sections are copied.
+TEST(EndToEnd, weeklyUpdatesWithAutomaticSections) {
+  Producer producer{ChunkingOptions{16384}};
+  Version version = initialVersion();
+  auto [blob, noDiff] = producer.publish(version);
+  expectValidBlob(blob, version);
+  const size_t numSections = SectionedFrame::read(blob)->numSections();
+  EXPECT_GT(numSections, 150u);
+  Bytes consumerBlob = blob;
+
+  // Each step changes the `version`, publishes it, and checks that the diff
+  // has at most `maxPatches` patches and copies most of the content.
+  auto step = [&producer, &version, &consumerBlob](size_t maxPatches) {
+    auto [newBlob, diff] = producer.publish(version);
+    auto summary = describeDiff(diff);
+    ASSERT_TRUE(hasValue(summary));
+    EXPECT_LE(summary->numPatches_, maxPatches) << summary->toString();
+    EXPECT_GT(summary->copiedBytes_, summary->targetSize_ * 9 / 10)
+        << summary->toString();
+    EXPECT_LT(diff.size(), newBlob.size() / 20) << summary->toString();
+    auto applied = applyDiff(consumerBlob, diff);
+    ASSERT_TRUE(hasValue(applied));
+    EXPECT_EQ(applied.value(), newBlob);
+    consumerBlob = std::move(applied).value();
+    expectValidBlob(consumerBlob, version);
+  };
+
+  // Week 1: some inserts and deletes in the payload, each of which changes
+  // one or two sections.
+  insertAndErase(version.payload_, 5, 1);
+  step(10);
+  // Week 2: new words in the dictionary (whose sections are merged into a few
+  // units, because a sorted array has no repetitions with a period of 4 bytes,
+  // see `Chunking.h`).
+  for (uint64_t word : {17ull, 777'777ull}) {
+    version.dictionary_.insert(
+        std::lower_bound(version.dictionary_.begin(), version.dictionary_.end(),
+                         word),
+        word);
+  }
+  step(2);
+  // Week 3: nothing changes.
+  step(0);
+  // Week 4: a new section is appended.
+  version.extra_.push_back(std::vector<uint64_t>(10'000, 5));
+  step(1);
 }
 
 // A diff can only be applied to the version that it was computed from; a

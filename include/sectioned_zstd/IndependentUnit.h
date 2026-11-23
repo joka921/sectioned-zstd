@@ -76,6 +76,16 @@ Expected<CompressedUnit> compressIndependentUnit(ConstBytes data,
                                                  int compressionLevel,
                                                  bool endInStartState);
 
+// Return true iff `end`, the last bytes of some data with `totalSize` bytes,
+// contains the three matches that `compressIndependentUnit` needs to end a
+// compressed unit of the data in the start state (see above), without
+// referring to the bytes before `end`. This is a cheap necessary condition
+// that is used to avoid compressing data that most likely cannot end in the
+// start state (see `SectionedFrameBuilder`); `compressIndependentUnit` may
+// still fail (if the end is not cheap), or succeed with matches that partially
+// lie before `end` or with raw blocks.
+bool hasFinalMatchesNearEnd(ConstBytes end, size_t totalSize);
+
 }  // namespace sectioned_zstd
 
 #endif  // SECTIONED_ZSTD_INDEPENDENTUNIT_H

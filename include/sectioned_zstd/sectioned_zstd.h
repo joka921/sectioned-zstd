@@ -16,6 +16,7 @@
 // or extend the format. See `README.md` and `docs/` for an overview.
 
 #include "sectioned_zstd/Buffer.h"
+#include "sectioned_zstd/Chunking.h"
 #include "sectioned_zstd/ContentHash.h"
 #include "sectioned_zstd/Expected.h"
 #include "sectioned_zstd/FrameBlocks.h"

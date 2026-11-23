@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "sectioned_zstd/Buffer.h"
+#include "sectioned_zstd/Chunking.h"
 #include "sectioned_zstd/ContentHash.h"
 #include "sectioned_zstd/Expected.h"
 #include "sectioned_zstd/Span.h"
@@ -30,18 +31,20 @@
 //   └────────┴────────────────┴────────────────┴─────┴──────────────────────┘
 //
 // The sections are chosen by the writer, typically along the natural parts of
-// the data. Their compressed blocks form INDEPENDENT UNITS (see
-// `IndependentUnit.h`): each unit can be decompressed on its own, and the
-// compressed blocks of a unit can be copied verbatim into another sectioned
-// frame. Ideally, each section is a unit of its own. A section is merged with
-// the following section(s) into one unit if its compression cannot end in the
-// start state of the decoder, which depends on the data near its end (see
-// `IndependentUnit.h` and "Limitations" in `README.md`; short, empty, and
-// random sections are stored uncompressed instead, and are always units of
-// their own). The index stores the size and the SHA-256 hash of the content of
-// each section, so it can be determined without decompression whether a unit
-// of one frame can be reused for another frame with partially the same
-// content. The file format is described in `docs/format.md`.
+// the data, or automatically by content-defined chunking (see `Chunking.h` and
+// `compressWithAutomaticSections` below). Their compressed blocks form
+// INDEPENDENT UNITS (see `IndependentUnit.h`): each unit can be decompressed on
+// its own, and the compressed blocks of a unit can be copied verbatim into
+// another sectioned frame. Ideally, each section is a unit of its own. A
+// section is merged with the following section(s) into one unit if its
+// compression cannot end in the start state of the decoder, which depends on
+// the data near its end (see `IndependentUnit.h` and "Limitations" in
+// `README.md`; short, empty, and random sections are stored uncompressed
+// instead, and are always units of their own). The index stores the size and
+// the SHA-256 hash of the content of each section, so it can be determined
+// without decompression whether a unit of one frame can be reused for another
+// frame with partially the same content. The file format is described in
+// `docs/format.md`.
 //
 // Everything only uses the stable API of ZSTD that exists in all supported
 // versions. Nothing throws for invalid input or if ZSTD fails; errors are
@@ -241,6 +244,23 @@ class SectionedFrameBuilder {
 Expected<std::vector<char>> compressSectioned(
     ConstBytes data, Span<const uint64_t> sectionSizes, int compressionLevel,
     const SectionedFrame* reusableBase = nullptr);
+
+// Compress `data` as a sectioned frame with AUTOMATIC SECTIONS: the sections
+// are chosen by content-defined chunking with the `options` (see
+// `Chunking.h`), so the sections of two versions of some data that only differ
+// by a few insertions, deletions, or changes are mostly the same, and a diff
+// between the two frames (see `SectionedDiff.h`) copies them. If
+// `fixedSectionSizes` are given, these sections are split further (each of
+// their boundaries is also a boundary of the result), which is useful to align
+// the sections with the natural parts of the data. The `reusableBase` is used
+// as in `compressSectioned`; it should have been compressed with the same
+// `options`, otherwise its units cannot be reused. Return an error if the
+// `options` are invalid, if the `fixedSectionSizes` do not add up to
+// `data.size()`, or if ZSTD fails to compress.
+Expected<std::vector<char>> compressWithAutomaticSections(
+    ConstBytes data, const ChunkingOptions& options, int compressionLevel,
+    const SectionedFrame* reusableBase = nullptr,
+    Span<const uint64_t> fixedSectionSizes = {});
 
 }  // namespace sectioned_zstd
 

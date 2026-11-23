@@ -397,6 +397,19 @@ Expected<bool> SectionedFrameBuilder::tryToCompressPending(bool isLast) {
   if (pendingSections_.empty()) {
     return true;
   }
+  // If the pending sections are already merged because the first of them
+  // cannot end in the start state, then only try again if the last part has
+  // the final matches. Otherwise, every section that is added to a long chain
+  // of merged sections would compress the whole chain again.
+  if (pendingParts_.size() > 1 && !isLast) {
+    uint64_t totalSize = 0;
+    for (auto part : pendingParts_) {
+      totalSize += part.size();
+    }
+    if (!hasFinalMatchesNearEnd(pendingParts_.back(), totalSize)) {
+      return false;
+    }
+  }
   // Concatenate the pending parts if there is more than one.
   std::vector<char> concatenation;
   ConstBytes content = pendingParts_.front();
@@ -550,6 +563,19 @@ Expected<std::vector<char>> compressSectioned(
     }
   }
   return std::move(builder).finish();
+}
+
+// _____________________________________________________________________________
+Expected<std::vector<char>> compressWithAutomaticSections(
+    ConstBytes data, const ChunkingOptions& options, int compressionLevel,
+    const SectionedFrame* reusableBase,
+    Span<const uint64_t> fixedSectionSizes) {
+  auto sectionSizes = chooseSectionSizes(data, options, fixedSectionSizes);
+  if (!sectionSizes.hasValue()) {
+    return std::move(sectionSizes).error();
+  }
+  return compressSectioned(data, sectionSizes.value(), compressionLevel,
+                           reusableBase);
 }
 
 }  // namespace sectioned_zstd

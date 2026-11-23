@@ -65,11 +65,10 @@ struct FinalMatches {
 };
 
 // Find the three final matches (see `IndependentUnit.h`) in `data`, as
-// late as possible. They must not overlap, and must start at most
-// `maxUncompressedTail` bytes before the end of `data`. Return `std::nullopt`
-// if there are no such matches.
-std::optional<FinalMatches> findFinalMatches(ConstBytes data) {
-  const size_t maxTail = maxUncompressedTail(data.size());
+// late as possible. They must not overlap, and must start at most `maxTail`
+// bytes before the end of `data`. Return `std::nullopt` if there are no such
+// matches.
+std::optional<FinalMatches> findFinalMatches(ConstBytes data, size_t maxTail) {
   const size_t lowerBound = data.size() > maxTail ? data.size() - maxTail : 0;
   // Return the largest position `p` of a match with the `offset` that ends at
   // or before `limit` (`p + matchLength <= limit`).
@@ -224,7 +223,8 @@ Expected<CompressedUnit> compressIndependentUnit(ConstBytes data,
     }
     return regular;
   }
-  if (auto matches = findFinalMatches(data); matches.has_value()) {
+  if (auto matches = findFinalMatches(data, maxUncompressedTail(data.size()));
+      matches.has_value()) {
     const auto [match8, match4, match1] = matches.value();
     // Everything before the first match is compressed regularly, the rest is
     // written by hand (see `IndependentUnit.h`).
@@ -278,6 +278,11 @@ Expected<CompressedUnit> compressIndependentUnit(ConstBytes data,
     return raw;
   }
   return regular;
+}
+
+// _____________________________________________________________________________
+bool hasFinalMatchesNearEnd(ConstBytes end, size_t totalSize) {
+  return findFinalMatches(end, maxUncompressedTail(totalSize)).has_value();
 }
 
 }  // namespace sectioned_zstd

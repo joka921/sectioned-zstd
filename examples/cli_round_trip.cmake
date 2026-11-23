@@ -48,7 +48,31 @@ run(decompress ${WORK_DIR}/applied.szst ${WORK_DIR}/applied.txt)
 run(info ${WORK_DIR}/applied.szst)
 run(info ${WORK_DIR}/v1-to-v2.diff)
 
-foreach (pair "v2.szst;applied.szst" "v2.txt;applied.txt")
+# The same with automatic sections. Each line ends with a run of 20 equal
+# bytes, after which a section can end (see `Chunking.h`).
+set(v3 "")
+set(v4 "")
+foreach (i RANGE 1999)
+  set(line3 "line ${i}: 00000000000000000000\n")
+  string(APPEND v3 "${line3}")
+  if (i EQUAL 300)
+    string(APPEND v4 "an inserted line\n")
+  endif ()
+  if (NOT i EQUAL 1500)
+    string(APPEND v4 "${line3}")
+  endif ()
+endforeach ()
+file(WRITE ${WORK_DIR}/v3.txt "${v3}")
+file(WRITE ${WORK_DIR}/v4.txt "${v4}")
+run(compress ${WORK_DIR}/v3.txt ${WORK_DIR}/v3.szst --auto 4K)
+run(compress ${WORK_DIR}/v4.txt ${WORK_DIR}/v4.szst --auto 4K
+    --base ${WORK_DIR}/v3.szst)
+run(diff ${WORK_DIR}/v3.szst ${WORK_DIR}/v4.szst ${WORK_DIR}/v3-to-v4.diff)
+run(apply ${WORK_DIR}/v3.szst ${WORK_DIR}/v3-to-v4.diff ${WORK_DIR}/applied4.szst)
+run(decompress ${WORK_DIR}/applied4.szst ${WORK_DIR}/applied4.txt)
+
+foreach (pair "v2.szst;applied.szst" "v2.txt;applied.txt"
+         "v4.szst;applied4.szst" "v4.txt;applied4.txt")
   list(GET pair 0 expected)
   list(GET pair 1 actual)
   execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files

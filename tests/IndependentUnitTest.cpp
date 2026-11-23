@@ -211,3 +211,23 @@ TEST(IndependentUnit, sortedIntegerArrays) {
       SingleSegmentFrame::decompressBlocks(unit->blocks_, padded.size(), out)));
   EXPECT_EQ(out, padded);
 }
+
+// `hasFinalMatchesNearEnd` only looks at the given end of the data.
+TEST(IndependentUnit, hasFinalMatchesNearEnd) {
+  auto data = binaryLike(100'000, 1);
+  EXPECT_TRUE(hasFinalMatchesNearEnd(data, data.size()));
+  EXPECT_TRUE(hasFinalMatchesNearEnd(ConstBytes{data}.last(1000), 10'000'000));
+  EXPECT_FALSE(hasFinalMatchesNearEnd(randomBytes(10'000, 2), 10'000));
+  EXPECT_FALSE(hasFinalMatchesNearEnd({}, 0));
+  // After random bytes, 16 zero bytes are not enough (the three matches must
+  // not overlap, and the first one refers to 8 bytes before it), but 17 are.
+  EXPECT_FALSE(hasFinalMatchesNearEnd(
+      concat(randomBytes(100, 3), Bytes(16, '\0')), 116));
+  EXPECT_TRUE(hasFinalMatchesNearEnd(
+      concat(randomBytes(100, 3), Bytes(17, '\0')), 117));
+  // The matches must start at most `max(4096, totalSize / 20)` bytes before
+  // the end.
+  auto lateMatches = concat(Bytes(17, '\0'), randomBytes(5000, 4));
+  EXPECT_FALSE(hasFinalMatchesNearEnd(lateMatches, lateMatches.size()));
+  EXPECT_TRUE(hasFinalMatchesNearEnd(lateMatches, 1'000'000));
+}

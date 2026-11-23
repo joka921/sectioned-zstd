@@ -53,6 +53,7 @@ endif ()
 # ______________________________________________________________________________
 # The library.
 add_library(sectioned_zstd
+    src/Chunking.cpp
     src/ContentHash.cpp
     src/FrameBlocks.cpp
     src/FrameHeader.cpp

@@ -65,27 +65,52 @@ may fail to end in the start state.
 
 ## Diff
 
+A diff consists of a header, a list of entries, and the payloads of the
+patches. Each entry produces one or more consecutive sections of the target,
+in order: a **copy** of consecutive sections of the base, or a **patch** with
+the content of consecutive sections of the target. The size of a diff is
+therefore proportional to the number of changes, not to the number of
+sections.
+
 | Size | Field |
 |---|---|
 | 8 | magic bytes `SZSTDIFF` |
 | 2 | version of the diff format, currently 1 |
 | 4 | ZSTD compression level of the target (signed), used for the sections that are compressed while applying the diff |
-| 8 | number of sections *S* of the target |
-| 57 × *S* | per section of the target: see below |
-| | the payloads of the patches, in the order of the sections |
+| 32 | fingerprint of the base: the SHA-256 hash of the sizes (8 bytes each) and SHA-256 hashes of all sections of the base, in order (the same bytes as the per-section part of its index) |
+| 8 | number of entries *E* |
+| | *E* entries, see below |
+| | the payloads of the patches, in the order of the entries |
 
-Per section of the target:
+A copy (25 bytes):
 
 | Size | Field |
 |---|---|
-| 8 | size of the content of the section |
-| 32 | SHA-256 hash of the content of the section |
-| 1 | kind: `0` = copy, `1` = patch |
-| 8 | copy: index of the copied section of the base. Patch: index of the section of the base that is the reference of the patch, or `0xFFFFFFFFFFFFFFFF` for none |
-| 8 | size of the payload (always `0` for a copy) |
+| 1 | kind: `0` |
+| 8 | index of the first copied section of the base |
+| 8 | number of copied sections (at least 1) |
+| 8 | total size of the content of the copied sections |
+
+A patch (33 bytes + 40 bytes per section):
+
+| Size | Field |
+|---|---|
+| 1 | kind: `1` |
+| 8 | index of the first section of the base in the reference |
+| 8 | number of sections of the base in the reference (`0` for no reference) |
+| 8 | number of sections of the target in the patch *P* (at least 1) |
+| 8 | size of the payload |
+| 40 × *P* | per section of the target: size of its content (8), SHA-256 hash of its content (32) |
 
 The payload of a patch is a regular ZSTD frame (with content size and checksum)
-that was compressed with the reference section as a prefix (`ZSTD_CCtx_refPrefix`,
-like `zstd --patch-from`), see [`PatchFrom.h`](../include/sectioned_zstd/PatchFrom.h).
-Its window may be larger than the default limit of decompressors, so it has to
-be decompressed with a raised `ZSTD_d_windowLogMax`.
+of the concatenated content of its sections, which was compressed with the
+concatenated content of the reference sections as a prefix
+(`ZSTD_CCtx_refPrefix`, like `zstd --patch-from`), see
+[`PatchFrom.h`](../include/sectioned_zstd/PatchFrom.h). Its window may be
+larger than the default limit of decompressors, so it has to be decompressed
+with a raised `ZSTD_d_windowLogMax`.
+
+`applyDiff` checks the fingerprint (a diff only applies to its base), that all
+indices and sizes of the entries match the base, and the SHA-256 hash of every
+patched section. The sections and hashes of the copied sections are taken from
+the index of the base.

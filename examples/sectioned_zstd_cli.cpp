@@ -35,9 +35,13 @@ constexpr const char* usage = R"(Usage:
                             must add up to the size of the input
         --chunk <n>         sections of <n> bytes each (the last one may be
                             smaller)
+        --auto <n>          automatic (content-defined) sections with an
+                            average size of about <n> bytes (at least 4K);
+                            with --sections, these are split further
         --base <file>       a sectioned frame whose units are copied for
                             sections with the same content
-      Without --sections and --chunk, the input is a single section.
+      Without --sections, --chunk, and --auto, the input is a single section.
+      Sizes may have the suffix K, M, or G (powers of 1024).
   sectioned-zstd decompress <input> <output>
       Decompress a sectioned (or any single-frame) ZSTD file.
   sectioned-zstd diff <base> <target> <output> [--level <n>]
@@ -83,14 +87,27 @@ void writeFile(const std::string& path, ConstBytes bytes) {
   }
 }
 
-// Parse a non-negative integer.
+// Parse a non-negative integer, optionally with the suffix K, M, or G (powers
+// of 1024).
 uint64_t parseNumber(const std::string& text) {
   char* end = nullptr;
   auto value = std::strtoull(text.c_str(), &end, 10);
-  if (text.empty() || *end != '\0') {
+  const std::string suffix{end};
+  int shift = 0;
+  if (suffix == "K") {
+    shift = 10;
+  } else if (suffix == "M") {
+    shift = 20;
+  } else if (suffix == "G") {
+    shift = 30;
+  } else if (!suffix.empty()) {
     fail("invalid number: " + text);
   }
-  return value;
+  if (text.empty() || end == text.c_str() ||
+      (value << shift) >> shift != value) {
+    fail("invalid number: " + text);
+  }
+  return value << shift;
 }
 
 // The options and positional arguments of a command line.
@@ -99,6 +116,7 @@ struct Arguments {
   std::optional<int> level_;
   std::optional<std::string> sections_;
   std::optional<uint64_t> chunk_;
+  std::optional<uint64_t> auto_;
   std::optional<std::string> base_;
 };
 
@@ -119,6 +137,8 @@ Arguments parseArguments(int argc, char** argv) {
       result.sections_ = value();
     } else if (argument == "--chunk") {
       result.chunk_ = parseNumber(value());
+    } else if (argument == "--auto") {
+      result.auto_ = parseNumber(value());
     } else if (argument == "--base") {
       result.base_ = value();
     } else if (argument.rfind("--", 0) == 0) {
@@ -200,10 +220,16 @@ int main(int argc, char** argv) {
       baseBytes = readFile(arguments.base_.value());
       base = valueOrFail(SectionedFrame::read(baseBytes));
     }
-    auto compressed = valueOrFail(
-        compressSectioned(input, sectionSizes(arguments, input.size()),
-                          arguments.level_.value_or(3),
-                          base.has_value() ? &base.value() : nullptr));
+    const int level = arguments.level_.value_or(3);
+    const SectionedFrame* reusableBase =
+        base.has_value() ? &base.value() : nullptr;
+    auto sizes = sectionSizes(arguments, input.size());
+    auto compressed =
+        valueOrFail(arguments.auto_.has_value()
+                        ? compressWithAutomaticSections(
+                              input, ChunkingOptions{arguments.auto_.value()},
+                              level, reusableBase, sizes)
+                        : compressSectioned(input, sizes, level, reusableBase));
     writeFile(files[1], compressed);
   } else if (command == "decompress") {
     expectFiles(2);
