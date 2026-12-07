@@ -262,6 +262,14 @@ Expected<std::vector<char>> compressWithAutomaticSections(
     const SectionedFrame* reusableBase = nullptr,
     Span<const uint64_t> fixedSectionSizes = {});
 
+// Same as above, but each of the `fixedSections` is either split further or
+// kept as a single section (see `FixedSection` in `Chunking.h`). For example, a
+// large dictionary that only changes as a whole can be kept as a single
+// section, while the payload after it is split into automatic sections.
+Expected<std::vector<char>> compressWithAutomaticSections(
+    ConstBytes data, const ChunkingOptions& options, int compressionLevel,
+    const SectionedFrame* reusableBase, Span<const FixedSection> fixedSections);
+
 }  // namespace sectioned_zstd
 
 #endif  // SECTIONED_ZSTD_SECTIONEDFRAME_H

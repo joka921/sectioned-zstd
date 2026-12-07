@@ -245,3 +245,93 @@ TEST(Chunking, diffsOfAutomaticSections) {
   ASSERT_TRUE(hasValue(applied));
   EXPECT_EQ(applied.value(), target);
 }
+
+// A fixed section that is not split automatically stays a single section (and
+// a unit of its own), while the other fixed sections are split. A diff copies
+// the unsplit section as a whole when only the other sections change.
+TEST(Chunking, fixedSectionsThatAreNotSplit) {
+  auto dictionary = binaryLike(1'000'000, 8);
+  auto payload = binaryLike(1'000'000, 9);
+  auto concatenate = [](const Bytes& a, const Bytes& b) {
+    Bytes result = a;
+    result.insert(result.end(), b.begin(), b.end());
+    return result;
+  };
+  auto data = concatenate(dictionary, payload);
+  const std::vector<FixedSection> fixed{{16, false},
+                                        {dictionary.size() - 16, false},
+                                        {0, true},
+                                        {payload.size(), true}};
+  auto sizes = chooseSectionSizes(data, ChunkingOptions{16384},
+                                  Span<const FixedSection>{fixed});
+  ASSERT_TRUE(hasValue(sizes));
+  ASSERT_GT(sizes->size(), 30u);
+  EXPECT_EQ(sizes.value()[0], 16u);
+  EXPECT_EQ(sizes.value()[1], dictionary.size() - 16);
+  EXPECT_EQ(sizes.value()[2], 0u);
+  EXPECT_EQ(std::accumulate(sizes->begin(), sizes->end(), uint64_t{0}),
+            data.size());
+
+  // The same result via the overload with the `ChunkingParameters`.
+  auto parameters = chunkingParameters(ChunkingOptions{16384}).value();
+  EXPECT_EQ(
+      chooseSectionSizes(data, parameters, Span<const FixedSection>{fixed})
+          .value(),
+      sizes.value());
+
+  // All fixed sections unsplit: exactly the fixed sizes.
+  std::vector<FixedSection> unsplit{{data.size() / 3, false},
+                                    {data.size() - data.size() / 3, false}};
+  EXPECT_EQ(chooseSectionSizes(data, ChunkingOptions{16384},
+                               Span<const FixedSection>{unsplit})
+                .value(),
+            (Sizes{data.size() / 3, data.size() - data.size() / 3}));
+
+  // Errors: the sizes do not add up, or the options are invalid.
+  std::vector<FixedSection> tooShort{{100, false}};
+  std::vector<FixedSection> tooLong{{3'000'000, false}};
+  EXPECT_TRUE(isError(chooseSectionSizes(data, ChunkingOptions{16384},
+                                         Span<const FixedSection>{tooShort}),
+                      ErrorCode::InvalidArgument, "add up"));
+  EXPECT_TRUE(isError(chooseSectionSizes(data, ChunkingOptions{16384},
+                                         Span<const FixedSection>{tooLong}),
+                      ErrorCode::InvalidArgument, "add up"));
+  EXPECT_TRUE(isError(chooseSectionSizes(data, ChunkingOptions{0},
+                                         Span<const FixedSection>{fixed}),
+                      ErrorCode::InvalidArgument));
+  EXPECT_TRUE(isError(
+      compressWithAutomaticSections(data, ChunkingOptions{16384}, 1, nullptr,
+                                    Span<const FixedSection>{tooShort}),
+      ErrorCode::InvalidArgument, "add up"));
+
+  // Compress, change the payload, and diff. The unsplit section is a unit of
+  // its own.
+  auto base =
+      compressWithAutomaticSections(data, ChunkingOptions{16384}, 1, nullptr,
+                                    Span<const FixedSection>{fixed})
+          .value();
+  auto baseFrame = SectionedFrame::read(base).value();
+  EXPECT_EQ(baseFrame.section(1).size_, dictionary.size() - 16);
+  size_t dictionaryUnit = baseFrame.unitOfSection(1).value();
+  EXPECT_EQ(baseFrame.firstSectionOfUnit(dictionaryUnit), 1u);
+  EXPECT_EQ(baseFrame.firstSectionOfUnit(dictionaryUnit + 1), 2u);
+
+  auto editedPayload = payload;
+  editedPayload.insert(editedPayload.begin() + 500'000, 100, 'z');
+  auto edited = concatenate(dictionary, editedPayload);
+  std::vector<FixedSection> editedFixed = fixed;
+  editedFixed.back().size_ = editedPayload.size();
+  auto target =
+      compressWithAutomaticSections(edited, ChunkingOptions{16384}, 1,
+                                    &baseFrame,
+                                    Span<const FixedSection>{editedFixed})
+          .value();
+  auto diff = computeDiff(base, target);
+  ASSERT_TRUE(hasValue(diff));
+  auto summary = describeDiff(diff.value()).value();
+  EXPECT_EQ(summary.numPatches_, 1u);
+  EXPECT_GT(summary.copiedBytes_, edited.size() * 95 / 100);
+  auto applied = applyDiff(base, diff.value());
+  ASSERT_TRUE(hasValue(applied));
+  EXPECT_EQ(applied.value(), target);
+}

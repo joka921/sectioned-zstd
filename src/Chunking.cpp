@@ -179,29 +179,57 @@ Expected<ChunkingParameters> chunkingParameters(
 // _____________________________________________________________________________
 Expected<std::vector<uint64_t>> chooseSectionSizes(
     ConstBytes data, const ChunkingParameters& parameters,
-    Span<const uint64_t> fixedSectionSizes) {
+    Span<const FixedSection> fixedSections) {
   std::vector<uint64_t> result;
-  if (fixedSectionSizes.empty()) {
-    appendSectionSizes(result, data, parameters);
-    return result;
-  }
   uint64_t begin = 0;
-  for (uint64_t size : fixedSectionSizes) {
-    if (size > data.size() - begin) {
-      break;
+  for (const FixedSection& section : fixedSections) {
+    if (section.size_ > data.size() - begin) {
+      return Error{
+          "The fixed section sizes must add up to the size of the data",
+          ErrorCode::InvalidArgument};
     }
-    if (size == 0) {
-      result.push_back(0);
+    if (section.size_ == 0 || !section.splitAutomatically_) {
+      result.push_back(section.size_);
     } else {
-      appendSectionSizes(result, data.subspan(begin, size), parameters);
+      appendSectionSizes(result, data.subspan(begin, section.size_),
+                         parameters);
     }
-    begin += size;
+    begin += section.size_;
   }
   if (begin != data.size()) {
     return Error{"The fixed section sizes must add up to the size of the data",
                  ErrorCode::InvalidArgument};
   }
   return result;
+}
+
+// _____________________________________________________________________________
+Expected<std::vector<uint64_t>> chooseSectionSizes(
+    ConstBytes data, const ChunkingParameters& parameters,
+    Span<const uint64_t> fixedSectionSizes) {
+  if (fixedSectionSizes.empty()) {
+    std::vector<uint64_t> result;
+    appendSectionSizes(result, data, parameters);
+    return result;
+  }
+  std::vector<FixedSection> fixedSections;
+  fixedSections.reserve(fixedSectionSizes.size());
+  for (uint64_t size : fixedSectionSizes) {
+    fixedSections.push_back(FixedSection{size, true});
+  }
+  return chooseSectionSizes(data, parameters,
+                            Span<const FixedSection>{fixedSections});
+}
+
+// _____________________________________________________________________________
+Expected<std::vector<uint64_t>> chooseSectionSizes(
+    ConstBytes data, const ChunkingOptions& options,
+    Span<const FixedSection> fixedSections) {
+  auto parameters = chunkingParameters(options);
+  if (!parameters.hasValue()) {
+    return std::move(parameters).error();
+  }
+  return chooseSectionSizes(data, parameters.value(), fixedSections);
 }
 
 // _____________________________________________________________________________

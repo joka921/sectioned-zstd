@@ -578,4 +578,16 @@ Expected<std::vector<char>> compressWithAutomaticSections(
                            reusableBase);
 }
 
+// _____________________________________________________________________________
+Expected<std::vector<char>> compressWithAutomaticSections(
+    ConstBytes data, const ChunkingOptions& options, int compressionLevel,
+    const SectionedFrame* reusableBase, Span<const FixedSection> fixedSections) {
+  auto sectionSizes = chooseSectionSizes(data, options, fixedSections);
+  if (!sectionSizes.hasValue()) {
+    return std::move(sectionSizes).error();
+  }
+  return compressSectioned(data, sectionSizes.value(), compressionLevel,
+                           reusableBase);
+}
+
 }  // namespace sectioned_zstd

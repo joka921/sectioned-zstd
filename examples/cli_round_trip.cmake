@@ -71,6 +71,19 @@ run(diff ${WORK_DIR}/v3.szst ${WORK_DIR}/v4.szst ${WORK_DIR}/v3-to-v4.diff)
 run(apply ${WORK_DIR}/v3.szst ${WORK_DIR}/v3-to-v4.diff ${WORK_DIR}/applied4.szst)
 run(decompress ${WORK_DIR}/applied4.szst ${WORK_DIR}/applied4.txt)
 
+# Automatic sections within fixed sections, the first of which (prefixed by
+# `=`) is not split. It is a single section of its own, so the output of
+# `info` has to name its size.
+string(LENGTH "${v3}" v3Size)
+math(EXPR rest "${v3Size} - 20000")
+run(compress ${WORK_DIR}/v3.txt ${WORK_DIR}/v3-fixed.szst --auto 4K
+    --sections =20000,${rest})
+execute_process(COMMAND ${CLI} info ${WORK_DIR}/v3-fixed.szst
+                OUTPUT_VARIABLE info RESULT_VARIABLE result)
+if (NOT result EQUAL 0 OR NOT info MATCHES "section 0: 20000 bytes")
+  message(FATAL_ERROR "The unsplit section is missing: ${info}")
+endif ()
+
 foreach (pair "v2.szst;applied.szst" "v2.txt;applied.txt"
          "v4.szst;applied4.szst" "v4.txt;applied4.txt")
   list(GET pair 0 expected)

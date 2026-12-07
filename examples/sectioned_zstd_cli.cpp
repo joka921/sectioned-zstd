@@ -37,7 +37,8 @@ constexpr const char* usage = R"(Usage:
                             smaller)
         --auto <n>          automatic (content-defined) sections with an
                             average size of about <n> bytes (at least 4K);
-                            with --sections, these are split further
+                            with --sections, these are split further, except
+                            for the ones whose size is prefixed by `=`
         --base <file>       a sectioned frame whose units are copied for
                             sections with the same content
       Without --sections, --chunk, and --auto, the input is a single section.
@@ -150,14 +151,26 @@ Arguments parseArguments(int argc, char** argv) {
   return result;
 }
 
+// Return the fixed sections of `--sections`: a size prefixed by `=` is not
+// split by `--auto` (see `FixedSection`).
+std::vector<FixedSection> fixedSections(const std::string& sections) {
+  std::vector<FixedSection> result;
+  std::stringstream stream{sections};
+  std::string part;
+  while (std::getline(stream, part, ',')) {
+    const bool keep = !part.empty() && part.front() == '=';
+    result.push_back(
+        FixedSection{parseNumber(keep ? part.substr(1) : part), !keep});
+  }
+  return result;
+}
+
 // Return the section sizes for an input of `size` bytes.
 std::vector<uint64_t> sectionSizes(const Arguments& arguments, uint64_t size) {
   std::vector<uint64_t> result;
   if (arguments.sections_.has_value()) {
-    std::stringstream stream{arguments.sections_.value()};
-    std::string part;
-    while (std::getline(stream, part, ',')) {
-      result.push_back(parseNumber(part));
+    for (const auto& section : fixedSections(arguments.sections_.value())) {
+      result.push_back(section.size_);
     }
   } else if (arguments.chunk_.has_value()) {
     if (arguments.chunk_.value() == 0) {
@@ -224,12 +237,20 @@ int main(int argc, char** argv) {
     const SectionedFrame* reusableBase =
         base.has_value() ? &base.value() : nullptr;
     auto sizes = sectionSizes(arguments, input.size());
-    auto compressed =
-        valueOrFail(arguments.auto_.has_value()
-                        ? compressWithAutomaticSections(
-                              input, ChunkingOptions{arguments.auto_.value()},
-                              level, reusableBase, sizes)
-                        : compressSectioned(input, sizes, level, reusableBase));
+    std::vector<FixedSection> fixed;
+    if (arguments.sections_.has_value()) {
+      fixed = fixedSections(arguments.sections_.value());
+    } else {
+      for (uint64_t size : sizes) {
+        fixed.push_back(FixedSection{size, true});
+      }
+    }
+    auto compressed = valueOrFail(
+        arguments.auto_.has_value()
+            ? compressWithAutomaticSections(
+                  input, ChunkingOptions{arguments.auto_.value()}, level,
+                  reusableBase, Span<const FixedSection>{fixed})
+            : compressSectioned(input, sizes, level, reusableBase));
     writeFile(files[1], compressed);
   } else if (command == "decompress") {
     expectFiles(2);

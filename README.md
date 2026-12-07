@@ -153,7 +153,18 @@ them, and patches each run of changed sections relative to the sections of
 the base between the surrounding copies (rsync-style). So the cost of applying
 a diff becomes proportional to the *number of changes* instead of the size of
 the changed natural sections. The automatic sections can also be combined with
-natural sections (each natural boundary stays a boundary).
+natural sections (each natural boundary stays a boundary). A natural section can also be kept
+as a single section (`FixedSection{size, false}`, or a size prefixed by `=` in
+`sectioned-zstd compress --sections`), for example a large dictionary that only
+changes as a whole, while the payload after it is split automatically:
+
+```cpp
+std::vector<FixedSection> sections{{headerSize, false},
+                                   {dictionarySize, false},
+                                   {payloadSize, true}};
+auto frame = compressWithAutomaticSections(content, ChunkingOptions{}, 3,
+                                           &base, sections).value();
+```
 
 ### Measurements
 

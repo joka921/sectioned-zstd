@@ -85,19 +85,46 @@ struct ChunkingParameters {
 // options are invalid.
 Expected<ChunkingParameters> chunkingParameters(const ChunkingOptions& options);
 
+// A FIXED SECTION is a natural part of the data that is given by the user to
+// align the automatic sections with it (see `chooseSectionSizes`): each of its
+// boundaries is also a boundary of the automatic sections.
+struct FixedSection {
+  // The size of the section.
+  uint64_t size_ = 0;
+  // If true, the section is split further into automatic sections. If false,
+  // it stays a single section, no matter how large it is. This is useful for a
+  // large part of the data that is expected to either stay the same as a whole
+  // or to change completely (for example a dictionary that is only rebuilt
+  // from scratch): as a single section, it is a single unit that is copied by
+  // a diff with almost no overhead (one hash and one unit in the index), and
+  // its compression does not lose the matches across the boundaries of
+  // automatic sections.
+  bool splitAutomatically_ = true;
+};
+
 // Split `data` into automatic sections with the given `parameters` and return
 // their sizes, which add up to `data.size()` (the result is empty for empty
-// `data`). If `fixedSectionSizes` are given (they have to add up to
-// `data.size()`), then these sections are split further, such that each fixed
-// boundary is also a boundary of the result. This can be used to align
-// sections with the natural parts of the data. Return an error if the
-// `fixedSectionSizes` do not add up to `data.size()`.
+// `data`). If `fixedSections` are given (their sizes have to add up to
+// `data.size()`), then each of them is either split further or kept as a
+// single section (see `FixedSection`), such that each fixed boundary is also a
+// boundary of the result. A fixed section of size zero is kept as an empty
+// section. Return an error if the sizes of the `fixedSections` do not add up to
+// `data.size()`.
+Expected<std::vector<uint64_t>> chooseSectionSizes(
+    ConstBytes data, const ChunkingParameters& parameters,
+    Span<const FixedSection> fixedSections);
+
+// Same as above, but with fixed sections of the given sizes, all of which are
+// split further (or without fixed sections if `fixedSectionSizes` is empty).
 Expected<std::vector<uint64_t>> chooseSectionSizes(
     ConstBytes data, const ChunkingParameters& parameters,
     Span<const uint64_t> fixedSectionSizes = {});
 
-// Same as above, but with the parameters for the `options`. Return an error if
-// the `options` are invalid.
+// Same as the two functions above, but with the parameters for the `options`.
+// Return an error if the `options` are invalid.
+Expected<std::vector<uint64_t>> chooseSectionSizes(
+    ConstBytes data, const ChunkingOptions& options,
+    Span<const FixedSection> fixedSections);
 Expected<std::vector<uint64_t>> chooseSectionSizes(
     ConstBytes data, const ChunkingOptions& options,
     Span<const uint64_t> fixedSectionSizes = {});
