@@ -311,10 +311,15 @@ the requested ones):
   from the sections of the base between the copies around the changed sections
   (or, for large runs of changes, from the part of the base at the same
   relative position). Unchanged sections are found wherever they moved.
-* **Speed of the producer.** The chunking runs at 100–300 MB/s and the SHA-256
-  implementation (portable, without CPU extensions) at a few hundred MB/s, so
-  compressing with automatic sections at level 3 takes about twice as long as
-  a plain `ZSTD_compress`.
+* **Speed of the producer.** The chunking runs at 100–600 MB/s, and SHA-256
+  at about 1.4 GB/s with the SHA extensions of x86 processors (used
+  automatically if the processor supports them) or at about 400 MB/s with the
+  portable implementation (all other platforms). Compressing with automatic
+  sections at level 1 therefore takes about twice as long as a plain
+  `ZSTD_compress`. Applying a diff hashes every patched section, so on
+  processors without the SHA extensions, a diff that patches most of the
+  target can be slower to apply than decompressing, patching, and compressing
+  an ordinary frame.
 
 ## Building
 
@@ -355,8 +360,8 @@ If your project already has a CMake target for ZSTD, pass it via
   consumer does not decompress or compress anything at all (larger diffs,
   zero CPU on the consumer). With small automatic sections, the extra size is
   only the compressed size of the changed sections.
-* Faster producers: SHA-256 with CPU extensions, a vectorized chunker, and
-  parallel compression of the sections.
+* Faster producers: SHA-256 with the ARMv8 cryptography extensions, a
+  vectorized chunker, and parallel compression of the sections.
 * A streaming API.
 
 ## Origin and license

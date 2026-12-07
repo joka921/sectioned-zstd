@@ -8,11 +8,13 @@
 
 #include <gtest/gtest.h>
 
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "sectioned_zstd/ContentHash.h"
+#include "sectioned_zstd/detail/Sha256.h"
 
 using namespace sectioned_zstd;
 
@@ -63,4 +65,37 @@ TEST(ContentHash, paddingBoundaries) {
   for (const auto& [n, hash] : expected) {
     EXPECT_EQ(hashOf(pattern(n)), hash) << n;
   }
+}
+
+// The implementation with the SHA extensions gives the same states as the
+// portable one, for any number of blocks (the test is skipped if the processor
+// does not support the extensions).
+TEST(ContentHash, shaExtensionsMatchPortableImplementation) {
+  using namespace sectioned_zstd::detail;
+  if (!hasSha256Extensions()) {
+    GTEST_SKIP() << "The processor does not support the SHA extensions";
+  }
+  std::mt19937_64 random{42};
+  std::vector<unsigned char> data(64 * 100);
+  for (auto& byte : data) {
+    byte = static_cast<unsigned char>(random());
+  }
+  for (size_t numBlocks : {0, 1, 2, 3, 17, 100}) {
+    Sha256State portable = sha256InitialState;
+    Sha256State withExtensions = sha256InitialState;
+    sha256BlocksPortable(portable, data.data(), numBlocks);
+    sha256BlocksWithExtensions(withExtensions, data.data(), numBlocks);
+    EXPECT_EQ(portable, withExtensions) << numBlocks;
+    // `sha256Blocks` uses the extensions.
+    Sha256State dispatched = sha256InitialState;
+    sha256Blocks(dispatched, data.data(), numBlocks);
+    EXPECT_EQ(dispatched, withExtensions) << numBlocks;
+  }
+  // Continue from a state that is not the initial one.
+  Sha256State portable = sha256InitialState;
+  sha256BlocksPortable(portable, data.data(), 5);
+  Sha256State withExtensions = portable;
+  sha256BlocksPortable(portable, data.data() + 64 * 5, 7);
+  sha256BlocksWithExtensions(withExtensions, data.data() + 64 * 5, 7);
+  EXPECT_EQ(portable, withExtensions);
 }
