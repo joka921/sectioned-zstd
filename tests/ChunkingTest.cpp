@@ -321,11 +321,10 @@ TEST(Chunking, fixedSectionsThatAreNotSplit) {
   auto edited = concatenate(dictionary, editedPayload);
   std::vector<FixedSection> editedFixed = fixed;
   editedFixed.back().size_ = editedPayload.size();
-  auto target =
-      compressWithAutomaticSections(edited, ChunkingOptions{16384}, 1,
-                                    &baseFrame,
-                                    Span<const FixedSection>{editedFixed})
-          .value();
+  auto target = compressWithAutomaticSections(
+                    edited, ChunkingOptions{16384}, 1, &baseFrame,
+                    Span<const FixedSection>{editedFixed})
+                    .value();
   auto diff = computeDiff(base, target);
   ASSERT_TRUE(hasValue(diff));
   auto summary = describeDiff(diff.value()).value();
@@ -334,4 +333,62 @@ TEST(Chunking, fixedSectionsThatAreNotSplit) {
   auto applied = applyDiff(base, diff.value());
   ASSERT_TRUE(hasValue(applied));
   EXPECT_EQ(applied.value(), target);
+}
+
+// If the last section of a fixed section cannot end in the start state, then
+// it is split at the last position where it can, so that the large first part
+// is still a unit of its own (instead of being merged with the next section).
+TEST(Chunking, lastSectionOfFixedSectionSnapsToPossibleEnd) {
+  // Zeros followed by random bytes: the last possible end is close to the end
+  // of the zeros.
+  auto dictionary = compressibleWithoutFinalMatches(10);
+  auto payload = binaryLike(500'000, 11);
+  auto data = concat(dictionary, payload);
+  for (bool split : {false, true}) {
+    const std::vector<FixedSection> fixed{{dictionary.size(), split},
+                                          {payload.size(), true}};
+    auto sizes = chooseSectionSizes(data, ChunkingOptions{1 << 20},
+                                    Span<const FixedSection>{fixed})
+                     .value();
+    // The fixed boundary is still a boundary.
+    uint64_t end = 0;
+    size_t numDictionarySections = 0;
+    while (end < dictionary.size()) {
+      end += sizes.at(numDictionarySections++);
+    }
+    EXPECT_EQ(end, dictionary.size());
+    ASSERT_GE(numDictionarySections, 2u);
+    const uint64_t snapped = sizes[numDictionarySections - 1];
+    EXPECT_GE(dictionary.size() - snapped, 399'000u);
+    EXPECT_LE(dictionary.size() - snapped, 400'000u);
+
+    auto compressed =
+        compressWithAutomaticSections(data, ChunkingOptions{1 << 20}, 1,
+                                      nullptr, Span<const FixedSection>{fixed})
+            .value();
+    auto frame = SectionedFrame::read(compressed).value();
+    // The section before the snapped rest is a unit that ends in the start
+    // state and contains no section of the payload.
+    const size_t unit = frame.unitOfSection(numDictionarySections - 2).value();
+    EXPECT_TRUE(frame.unit(unit).endsInStartState_);
+    EXPECT_LE(frame.firstSectionOfUnit(unit + 1), numDictionarySections);
+    EXPECT_EQ(plainDecompress(compressed), data);
+  }
+
+  // The last fixed section is never snapped (the last unit of a frame does not
+  // need to end in the start state), and neither is a fixed section whose end
+  // already allows it.
+  const std::vector<FixedSection> lastOnly{{data.size(), false}};
+  EXPECT_EQ(chooseSectionSizes(data, ChunkingOptions{1 << 20},
+                               Span<const FixedSection>{lastOnly})
+                .value(),
+            Sizes{data.size()});
+  auto zeros = Bytes(100'000, '\0');
+  auto zerosFirst = concat(zeros, payload);
+  const std::vector<FixedSection> zerosFixed{{zeros.size(), false},
+                                             {payload.size(), false}};
+  EXPECT_EQ(chooseSectionSizes(zerosFirst, ChunkingOptions{1 << 20},
+                               Span<const FixedSection>{zerosFixed})
+                .value(),
+            (Sizes{zeros.size(), payload.size()}));
 }

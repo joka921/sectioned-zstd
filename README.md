@@ -165,7 +165,10 @@ the changed natural sections. The automatic sections can also be combined with
 natural sections (each natural boundary stays a boundary). A natural section can also be kept
 as a single section (`FixedSection{size, false}`, or a size prefixed by `=` in
 `sectioned-zstd compress --sections`), for example a large dictionary that only
-changes as a whole, while the payload after it is split automatically:
+changes as a whole, while the payload after it is split automatically. (If
+the data at the end of a fixed section does not allow its unit to end in the
+start state, the section is split at the last position where it can, so that
+almost all of it is still a unit of its own, see `FixedSection`.)
 
 ```cpp
 std::vector<FixedSection> sections{{headerSize, false},

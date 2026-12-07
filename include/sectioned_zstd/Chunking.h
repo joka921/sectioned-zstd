@@ -99,6 +99,16 @@ struct FixedSection {
   // a diff with almost no overhead (one hash and one unit in the index), and
   // its compression does not lose the matches across the boundaries of
   // automatic sections.
+  //
+  // NOTE: If the data of a fixed section (that is not at the end of the data)
+  // does not allow its last section to end in the start state (see above),
+  // then that section would be merged with the next one into a single unit,
+  // which could then only be copied together. Instead, the last section is
+  // split at the last position where it can end in the start state, if there
+  // is one, and the (typically short) rest becomes a section of its own. This
+  // also applies to a fixed section that is not split automatically, which
+  // thus becomes up to two sections: a large one that is a unit of its own,
+  // and the short rest.
   bool splitAutomatically_ = true;
 };
 
@@ -106,10 +116,10 @@ struct FixedSection {
 // their sizes, which add up to `data.size()` (the result is empty for empty
 // `data`). If `fixedSections` are given (their sizes have to add up to
 // `data.size()`), then each of them is either split further or kept as a
-// single section (see `FixedSection`), such that each fixed boundary is also a
-// boundary of the result. A fixed section of size zero is kept as an empty
-// section. Return an error if the sizes of the `fixedSections` do not add up to
-// `data.size()`.
+// single section (see `FixedSection`, also for the exception of its NOTE),
+// such that each fixed boundary is also a boundary of the result. A fixed
+// section of size zero is kept as an empty section. Return an error if the
+// sizes of the `fixedSections` do not add up to `data.size()`.
 Expected<std::vector<uint64_t>> chooseSectionSizes(
     ConstBytes data, const ChunkingParameters& parameters,
     Span<const FixedSection> fixedSections);
