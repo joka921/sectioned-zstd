@@ -128,6 +128,22 @@ TEST(EntryIndependence, reuseAndMerge) {
   merged = readFrame(compressParts(changed, &base, {true, 90'000}));
   EXPECT_EQ(numSectionsOfUnits(merged),
             (std::vector<uint64_t>{1, 2, 2, 1, 1, 1}));
+  // If one section of a merged unit changes again, the sections that did not
+  // change become units of their own again, and only the new section is
+  // compressed alone (it has no new neighbors).
+  // (The frame only holds a view of the compressed bytes.)
+  auto mergedBytes = compressParts(changed, &base, {true, 90'000});
+  auto mergedFrame = readFrame(mergedBytes);
+  auto changedAgain = changed;
+  changedAgain[3][0] ^= 2;
+  auto resplit =
+      readFrame(compressParts(changedAgain, &mergedFrame, {true, 90'000}));
+  EXPECT_EQ(numSectionsOfUnits(resplit),
+            (std::vector<uint64_t>{1, 2, 1, 1, 1, 1, 1}));
+  // A section that is larger than the maximum size is a unit of its own.
+  auto large = readFrame(compressParts(changed, &base, {true, 10'000}));
+  EXPECT_EQ(large.numUnits(), parts.size());
+
   // Without merging, each section is a unit.
   auto notMerged = readFrame(compressParts(changed, &base, {true, 0}));
   EXPECT_EQ(notMerged.numUnits(), parts.size());

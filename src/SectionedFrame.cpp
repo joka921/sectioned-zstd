@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -689,9 +690,24 @@ Expected<std::vector<char>> compressSectioned(
     return true;
   };
 
+  // The content of all sections of the `reusableBase` (only needed for the
+  // merging of units, see below).
+  std::set<std::pair<uint64_t, ContentHash>> baseSections;
+  if (maxMergedUnitSize > 0) {
+    for (const auto& section : reusableBase->index().sections_) {
+      baseSections.emplace(section.size_, section.hash_);
+    }
+  }
   SectionedFrameBuilder builder{compressionLevel, entryIndependent};
-  // The size of the sections that were added since the last unit.
+  if (reusableBase != nullptr) {
+    // The new frame is typically about as large as the base.
+    builder.reserve(reusableBase->compressedSize() +
+                    reusableBase->compressedSize() / 8);
+  }
+  // The size of the sections that were added since the last unit, and
+  // whether they are new (see below).
   uint64_t pendingSize = 0;
+  bool pendingIsNew = false;
   for (size_t i = 0; i < sections.size();) {
     auto candidates = baseUnits.find({sections[i].size_, sections[i].hash_});
     std::optional<size_t> reusableUnit;
@@ -709,8 +725,17 @@ Expected<std::vector<char>> compressSectioned(
       i += reusableBase->unit(reusableUnit.value()).numSections_;
       pendingSize = 0;
     } else {
+      // Only NEW content is merged. A section that the base already has (but
+      // in a unit that cannot be copied, typically a merged unit with another
+      // section that changed) becomes a unit of its own again, so that a
+      // merged unit only has to be compressed again once, and not in every
+      // following version in which one of its sections changes.
+      const bool isNew =
+          maxMergedUnitSize > 0 &&
+          baseSections.count({sections[i].size_, sections[i].hash_}) == 0;
       if (entryIndependent && pendingSize > 0 &&
-          pendingSize + sections[i].size_ > maxMergedUnitSize) {
+          (!isNew || !pendingIsNew || pendingSize >= maxMergedUnitSize ||
+           sections[i].size_ > maxMergedUnitSize - pendingSize)) {
         if (auto ended = builder.endUnit(); !ended.hasValue()) {
           return ended.error();
         }
@@ -718,6 +743,7 @@ Expected<std::vector<char>> compressSectioned(
       }
       appended = builder.addSection(contents[i], sections[i].hash_);
       pendingSize += sections[i].size_;
+      pendingIsNew = isNew;
       ++i;
     }
     if (!appended.hasValue()) {

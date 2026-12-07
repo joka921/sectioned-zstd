@@ -296,11 +296,14 @@ of `ZSTD_compress` for the same unit (within a few bytes).
 
 Consequently:
 
-* Sections can be small (16–32 KiB): a change costs one small unit, not a large
+* Sections can be small (4–32 KiB): a change costs one small unit, not a large
   one.
-* With a reusable base, consecutive changed sections are **merged** into a
-  single unit of at most `maxMergedUnitSize_` bytes, so that many neighboring
-  changes are compressed in one call.
+* With a reusable base, consecutive **new** sections are **merged** into a
+  single unit of at most `maxMergedUnitSize_` bytes, which saves the overhead
+  of compressing many small units one by one. When one section of a merged
+  unit changes later, its other sections become units of their own again.
+  Large caps do not pay off: every later change in a merged unit compresses
+  the whole unit again. About twice the average section size works best.
 * Units are decompressed **in place**, from the frame itself, without copying
   them behind a new frame header (`ZSTD_decompressContinue`).
 * A diff to such a frame (diff version 2) copies complete units and records the
@@ -319,6 +322,20 @@ Measured on a real 6.4 MB QLever blob at level 1, with random 8-byte edits. The
 
 Applying an ordinary `--patch-from` diff to the whole blob (decompress, patch,
 compress) takes 12.7 ms.
+
+Smaller sections cost compression: the index alone takes 57 bytes per section
+(3.5 % of the compressed size at 4 KiB, 11 % at 1 KiB), and each unit loses
+the matches into the previous ones (another 4 % at 4 KiB, 19 % at 1 KiB). Below
+about 4 KiB, applying a diff gets no faster either, because the cost per unit
+dominates. Over several versions of the same blob (one version that changes
+half of it, then versions with 10 scattered changes each), the best trade-offs
+were:
+
+| sections, merge cap | rewrite | each later version | size |
+|---|---|---|---|
+| 8 KiB, 16 KiB | 11.1 ms | 0.67 ms | +1.4 % |
+| 16 KiB, none | 11.1 ms | 0.95 ms | ±0 |
+| 32 KiB, none | 9.7 ms | 1.75 ms | −1.2 % |
 
 ## Limitations
 

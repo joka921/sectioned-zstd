@@ -70,11 +70,14 @@ struct ChunkingOptions {
   // `maxMergedUnitSize_`).
   bool entryIndependentUnits_ = false;
   // Only for `entryIndependentUnits_`, and only if a reusable base is given
-  // (see `compressSectioned`): consecutive sections that cannot be copied
-  // from the base are MERGED into units of at most this size, so that
-  // applying a diff with many neighboring changed sections compresses them in
-  // a single call. 0 disables the merging.
-  uint64_t maxMergedUnitSize_ = 256 * 1024;
+  // (see `compressSectioned`): consecutive NEW sections (whose content the
+  // base does not have) are MERGED into units of at most this size, which
+  // saves the overhead of compressing many small units one by one (see
+  // `UnitOptions` for the details). 0 disables the merging. Measured on real
+  // data, a cap of about twice the average section size works best: larger
+  // merged units cost more in the next version in which one of their
+  // sections changes.
+  uint64_t maxMergedUnitSize_ = 0;
 };
 
 // The parameters of the chunking algorithm (see above). They are derived from

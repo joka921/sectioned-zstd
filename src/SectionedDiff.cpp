@@ -434,6 +434,8 @@ Expected<void> appendCopiedSections(SectionedFrameBuilder& builder,
 Expected<std::vector<char>> applyParsedDiff(const ParsedDiff& diff,
                                             const SectionedFrame& base) {
   SectionedFrameBuilder builder{diff.compressionLevel_, diff.entryIndependent_};
+  // The target is typically about as large as the base.
+  builder.reserve(base.compressedSize() + base.compressedSize() / 8);
   DecompressedUnits baseUnits{base};
   // The decompressed patches, which have to stay alive until the builder is
   // finished (the builder only keeps views of them).

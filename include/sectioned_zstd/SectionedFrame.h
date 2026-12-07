@@ -145,6 +145,8 @@ class SectionedFrame {
   const SectionIndex& index() const { return index_; }
   size_t numSections() const { return index_.sections_.size(); }
   size_t numUnits() const { return index_.units_.size(); }
+  // The size of the compressed frame (including the index).
+  size_t compressedSize() const { return compressed_.size(); }
   const SectionInfo& section(size_t i) const { return index_.sections_.at(i); }
   const UnitInfo& unit(size_t u) const { return index_.units_.at(u); }
 
@@ -229,6 +231,11 @@ class SectionedFrameBuilder {
   // automatically) or if there are no such sections.
   Expected<void> endUnit();
 
+  // Reserve memory for a frame of `numBytes` compressed bytes. This only
+  // avoids the reallocations (and the page faults of fresh memory) while
+  // the frame grows, which dominate the cost of copying many units.
+  void reserve(size_t numBytes) { frame_.reserve(numBytes); }
+
   // Append a section with the given `content`, which has to stay valid until
   // `finish` is called. If the `hash` of the content is known, it can be
   // passed to avoid computing it again. Return an error if nothing can be
@@ -276,9 +283,13 @@ struct UnitOptions {
   // `EntryIndependence.h`).
   bool entryIndependent_ = false;
   // Only for `entryIndependent_` frames, and only if the `reusableBase` is
-  // such a frame as well: consecutive sections that cannot be copied from the
-  // base are merged into units of at most this size (a single section can be
-  // larger). 0 disables the merging, then each section is a unit of its own.
+  // such a frame as well: consecutive NEW sections, whose content the base
+  // does not have, are merged into units of at most this size (a single
+  // section can be larger). Every other section that cannot be copied is a
+  // unit of its own; in particular, when one section of a merged unit
+  // changes, its other sections become units of their own again, so that a
+  // merged unit is compressed again at most once. 0 disables the merging,
+  // then each section is a unit of its own.
   uint64_t maxMergedUnitSize_ = 0;
 };
 
