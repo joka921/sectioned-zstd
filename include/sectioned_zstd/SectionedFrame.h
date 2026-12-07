@@ -90,6 +90,11 @@ struct SectionIndex {
   // the target that it does not copy, such that the result is the target byte
   // for byte (see `SectionedDiff.h`).
   int compressionLevel_ = 0;
+  // True iff all units are ENTRY INDEPENDENT (version 2 of the index, see
+  // `EntryIndependence.h`): they can be copied to any position of another such
+  // frame. Otherwise (version 1), a unit can only follow a unit that ends in
+  // the start state.
+  bool entryIndependent_ = false;
 };
 
 // A view of a sectioned frame together with its parsed and validated index.
@@ -187,6 +192,10 @@ Expected<UninitializedBuffer> decompressAll(
 class SectionedFrameBuilder {
  private:
   int compressionLevel_;
+  // True iff the frame consists of entry-independent units (version 2, see
+  // `EntryIndependence.h`). Then the pending sections are only compressed by
+  // `endUnit` (or `copyUnit` or `finish`), as a single unit.
+  bool entryIndependent_ = false;
   // The frame header (whose content size is written by `finish`), followed by
   // the blocks of the units so far.
   std::vector<char> frame_;
@@ -209,7 +218,16 @@ class SectionedFrameBuilder {
 
  public:
   // The fresh units are compressed with the given ZSTD `compressionLevel`.
-  explicit SectionedFrameBuilder(int compressionLevel);
+  // If `entryIndependent` is true, the frame consists of entry-independent
+  // units (version 2, see above).
+  explicit SectionedFrameBuilder(int compressionLevel,
+                                 bool entryIndependent = false);
+
+  // Only for entry-independent units: compress the sections that were added
+  // since the last unit as a single unit. Return an error if ZSTD fails to
+  // compress. Does nothing for frames of version 1 (whose units are chosen
+  // automatically) or if there are no such sections.
+  Expected<void> endUnit();
 
   // Append a section with the given `content`, which has to stay valid until
   // `finish` is called. If the `hash` of the content is known, it can be
@@ -252,6 +270,18 @@ class SectionedFrameBuilder {
                   Span<const SectionInfo> sections);
 };
 
+// How `compressSectioned` forms the units of a frame.
+struct UnitOptions {
+  // If true, the frame consists of entry-independent units (version 2, see
+  // `EntryIndependence.h`).
+  bool entryIndependent_ = false;
+  // Only for `entryIndependent_` frames, and only if the `reusableBase` is
+  // such a frame as well: consecutive sections that cannot be copied from the
+  // base are merged into units of at most this size (a single section can be
+  // larger). 0 disables the merging, then each section is a unit of its own.
+  uint64_t maxMergedUnitSize_ = 0;
+};
+
 // Compress `data` as a sectioned frame with the ZSTD `compressionLevel`. The
 // sections have the given `sectionSizes`, whose sum must be `data.size()`. If a
 // `reusableBase` frame is given, then each of its units whose sections have the
@@ -260,10 +290,13 @@ class SectionedFrameBuilder {
 // state only at the end of the new frame). The result is deterministic for the
 // same version of ZSTD, and copying a unit yields the same result as
 // compressing it again. Return an error if the `sectionSizes` do not add up to
-// `data.size()`, or if ZSTD fails to compress.
+// `data.size()`, or if ZSTD fails to compress. The `unitOptions` decide how
+// the sections are grouped into units (see `UnitOptions`); a unit of the
+// `reusableBase` is only copied if both frames have the same version.
 Expected<std::vector<char>> compressSectioned(
     ConstBytes data, Span<const uint64_t> sectionSizes, int compressionLevel,
-    const SectionedFrame* reusableBase = nullptr);
+    const SectionedFrame* reusableBase = nullptr,
+    const UnitOptions& unitOptions = {});
 
 // Compress `data` as a sectioned frame with AUTOMATIC SECTIONS: the sections
 // are chosen by content-defined chunking with the `options` (see

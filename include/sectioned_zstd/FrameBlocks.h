@@ -154,10 +154,10 @@ struct SingleSegmentFrame {
   // last-block flag cleared), which have to decode to exactly `contentSize`
   // bytes, into `out`, which has to have room for `contentSize` bytes. The
   // blocks must not depend on blocks that precede them (see
-  // `IndependentUnit.h`). They are copied after a new frame header (and
-  // their last block gets the last-block flag), which is cheap compared to the
-  // decompression itself. Return an error if the blocks are corrupted, if they
-  // do not decode to exactly `contentSize` bytes, or if `out` is too small.
+  // `IndependentUnit.h`). They are decompressed in place, after a new frame
+  // header that is fed to ZSTD separately. Return an error if the blocks are
+  // corrupted, if they do not decode to exactly `contentSize` bytes, or if
+  // `out` is too small.
   static Expected<void> decompressBlocks(ConstBytes blocks,
                                          uint64_t contentSize,
                                          MutableBytes out);

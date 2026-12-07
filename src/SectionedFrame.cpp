@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 
+#include "sectioned_zstd/EntryIndependence.h"
 #include "sectioned_zstd/FrameBlocks.h"
 #include "sectioned_zstd/FrameHeader.h"
 #include "sectioned_zstd/IndependentUnit.h"
@@ -42,6 +43,8 @@ constexpr auto indexMagicVariant = SkippableMagicVariant::make<0xB>();
 constexpr std::array<char, 8> indexMagic{'S', 'Z', 'S', 'T',
                                          'D', 'I', 'D', 'X'};
 constexpr uint64_t indexVersion = 1;
+// The version of the index of frames with entry-independent units.
+constexpr uint64_t indexVersionEntryIndependent = 2;
 constexpr size_t indexHeaderSize = indexMagic.size() + 2 + 2 * 8 + 4;
 constexpr size_t serializedSectionSize = 8 + sizeof(ContentHash);
 constexpr size_t serializedUnitSize = 2 * 8 + 1;
@@ -53,7 +56,9 @@ Expected<void> appendIndexFrame(std::vector<char>& out,
   using detail::appendLittleEndian;
   std::vector<char> content;
   content.insert(content.end(), indexMagic.begin(), indexMagic.end());
-  appendLittleEndian<2>(content, indexVersion);
+  appendLittleEndian<2>(content, index.entryIndependent_
+                                     ? indexVersionEntryIndependent
+                                     : indexVersion);
   appendLittleEndian<8>(content, index.sections_.size());
   appendLittleEndian<8>(content, index.units_.size());
   appendLittleEndian<4>(content,
@@ -87,7 +92,7 @@ Expected<SectionIndex> parseIndex(ConstBytes content) {
   // The size was checked above, so these reads cannot fail.
   SZ_ASSERT(reader.read<2>(version) && reader.read<8>(numSections) &&
             reader.read<8>(numUnits) && reader.read<4>(compressionLevel));
-  if (version != indexVersion) {
+  if (version != indexVersion && version != indexVersionEntryIndependent) {
     return Error{
         "The index of a sectioned ZSTD frame has the unsupported version " +
         std::to_string(version)};
@@ -106,6 +111,7 @@ Expected<SectionIndex> parseIndex(ConstBytes content) {
   SectionIndex index;
   index.compressionLevel_ =
       static_cast<int32_t>(static_cast<uint32_t>(compressionLevel));
+  index.entryIndependent_ = version == indexVersionEntryIndependent;
   index.sections_.resize(numSections);
   index.units_.resize(numUnits);
   for (auto& section : index.sections_) {
@@ -379,9 +385,11 @@ Expected<UninitializedBuffer> decompressAll(ConstBytes compressed,
 }
 
 // _____________________________________________________________________________
-SectionedFrameBuilder::SectionedFrameBuilder(int compressionLevel)
-    : compressionLevel_{compressionLevel} {
+SectionedFrameBuilder::SectionedFrameBuilder(int compressionLevel,
+                                             bool entryIndependent)
+    : compressionLevel_{compressionLevel}, entryIndependent_{entryIndependent} {
   index_.compressionLevel_ = compressionLevel;
+  index_.entryIndependent_ = entryIndependent;
   // The content size is not known yet, it is written by `finish`.
   SingleSegmentFrame::appendHeader(frame_, 0);
 }
@@ -394,9 +402,11 @@ Expected<void> SectionedFrameBuilder::addSection(
   }
   // If the pending sections cannot end in the start state, they stay pending
   // and the new section is added to their unit.
-  auto compressed = tryToCompressPending(false);
-  if (!compressed.hasValue()) {
-    return std::move(compressed).error();
+  if (!entryIndependent_) {
+    auto compressed = tryToCompressPending(false);
+    if (!compressed.hasValue()) {
+      return std::move(compressed).error();
+    }
   }
   pendingParts_.push_back(content);
   pendingSections_.push_back(
@@ -418,6 +428,46 @@ Expected<void> SectionedFrameBuilder::copyUnit(const SectionedFrame& base,
   }
   auto sections = Span<const SectionInfo>{base.index().sections_}.subspan(
       base.firstSectionOfUnit(u), base.unit(u).numSections_);
+  if (entryIndependent_ != base.index().entryIndependent_) {
+    // The units of the two versions cannot be mixed: an entry-independent
+    // unit does not end in the start state, and a unit of version 1 needs it.
+    // So the sections of the unit are decompressed and added one by one (and
+    // each of them is a unit of its own in an entry-independent frame), as
+    // if they were compressed from scratch.
+    if (auto ended = endUnit(); !ended.hasValue()) {
+      return ended;
+    }
+    auto content = base.decompressUnit(u);
+    if (!content.hasValue()) {
+      return std::move(content).error();
+    }
+    uint64_t offset = 0;
+    for (const auto& section : sections) {
+      auto part = ConstBytes{content.value()}.subspan(offset, section.size_);
+      offset += section.size_;
+      // The builder only keeps a view of the section, which has to outlive
+      // the next compression of the pending sections (which clears the
+      // `ownedParts_` that are compressed).
+      UninitializedBuffer owned(part.size());
+      std::copy(part.begin(), part.end(), owned.begin());
+      if (auto added = addSection(owned, section.hash_); !added.hasValue()) {
+        return added;
+      }
+      ownedParts_.push_back(std::move(owned));
+      if (auto ended = endUnit(); !ended.hasValue()) {
+        return ended;
+      }
+    }
+    return {};
+  }
+  if (entryIndependent_) {
+    if (auto ended = endUnit(); !ended.hasValue()) {
+      return ended;
+    }
+    appendUnit(base.unitBlocks(u), base.unitLastBlockHeader(u), base.unit(u),
+               sections);
+    return {};
+  }
   auto compressed = tryToCompressPending(false);
   if (!compressed.hasValue()) {
     return std::move(compressed).error();
@@ -442,12 +492,47 @@ Expected<void> SectionedFrameBuilder::copyUnit(const SectionedFrame& base,
 }
 
 // _____________________________________________________________________________
+Expected<void> SectionedFrameBuilder::endUnit() {
+  if (!entryIndependent_) {
+    return {};
+  }
+  auto compressed = tryToCompressPending(true);
+  if (!compressed.hasValue()) {
+    return std::move(compressed).error();
+  }
+  return {};
+}
+
+// _____________________________________________________________________________
 Expected<bool> SectionedFrameBuilder::tryToCompressPending(bool isLast) {
   // NOTE: The last unit is also ended in the start state if possible, such
   // that the compressed form of a unit only depends on its content: it can then
   // be copied to any position, and copying it gives the same result as
   // compressing it again.
   if (pendingSections_.empty()) {
+    return true;
+  }
+  if (entryIndependent_) {
+    std::vector<char> concatenation;
+    ConstBytes content = pendingParts_.front();
+    if (pendingParts_.size() > 1) {
+      for (auto part : pendingParts_) {
+        concatenation.insert(concatenation.end(), part.begin(), part.end());
+      }
+      content = concatenation;
+    }
+    auto unit = compressEntryIndependentUnit(content, compressionLevel_);
+    if (!unit.hasValue()) {
+      return std::move(unit).error();
+    }
+    auto lastHeader = lastBlockHeaderOffset(unit->blocks_);
+    SZ_ASSERT(lastHeader.hasValue());
+    appendUnit(unit->blocks_, lastHeader.value(),
+               UnitInfo{pendingSections_.size(), unit->blocks_.size(), true},
+               pendingSections_);
+    pendingParts_.clear();
+    pendingSections_.clear();
+    ownedParts_.clear();
     return true;
   }
   // If the pending sections are already merged because the first of them
@@ -521,7 +606,9 @@ Expected<std::vector<char>> SectionedFrameBuilder::finish() && {
   if (index_.units_.empty()) {
     // A frame needs at least one block, so a frame without sections consists
     // of a single empty unit.
-    auto unit = compressIndependentUnit({}, compressionLevel_, false);
+    auto unit = entryIndependent_
+                    ? compressEntryIndependentUnit({}, compressionLevel_)
+                    : compressIndependentUnit({}, compressionLevel_, false);
     if (!unit.hasValue()) {
       return std::move(unit).error();
     }
@@ -543,7 +630,16 @@ Expected<std::vector<char>> SectionedFrameBuilder::finish() && {
 // _____________________________________________________________________________
 Expected<std::vector<char>> compressSectioned(
     ConstBytes data, Span<const uint64_t> sectionSizes, int compressionLevel,
-    const SectionedFrame* reusableBase) {
+    const SectionedFrame* reusableBase, const UnitOptions& unitOptions) {
+  const bool entryIndependent = unitOptions.entryIndependent_;
+  if (reusableBase != nullptr &&
+      reusableBase->index().entryIndependent_ != entryIndependent) {
+    // The units of the base cannot be copied.
+    reusableBase = nullptr;
+  }
+  const uint64_t maxMergedUnitSize = reusableBase != nullptr && entryIndependent
+                                         ? unitOptions.maxMergedUnitSize_
+                                         : 0;
   const Error sectionSizesError{
       "The section sizes must add up to the size of the data",
       ErrorCode::InvalidArgument};
@@ -576,11 +672,13 @@ Expected<std::vector<char>> compressSectioned(
   }
   // Return true iff unit `u` of the `reusableBase` can be copied for the
   // sections starting at `i`.
-  auto isReusable = [&sections, reusableBase](size_t i, size_t u) {
+  auto isReusable = [&sections, reusableBase, entryIndependent](size_t i,
+                                                                size_t u) {
     const auto& unit = reusableBase->unit(u);
     const size_t first = reusableBase->firstSectionOfUnit(u);
     if (unit.numSections_ > sections.size() - i ||
-        (!unit.endsInStartState_ && i + unit.numSections_ != sections.size())) {
+        (!entryIndependent && !unit.endsInStartState_ &&
+         i + unit.numSections_ != sections.size())) {
       return false;
     }
     for (size_t k = 0; k < unit.numSections_; ++k) {
@@ -591,7 +689,9 @@ Expected<std::vector<char>> compressSectioned(
     return true;
   };
 
-  SectionedFrameBuilder builder{compressionLevel};
+  SectionedFrameBuilder builder{compressionLevel, entryIndependent};
+  // The size of the sections that were added since the last unit.
+  uint64_t pendingSize = 0;
   for (size_t i = 0; i < sections.size();) {
     auto candidates = baseUnits.find({sections[i].size_, sections[i].hash_});
     std::optional<size_t> reusableUnit;
@@ -607,8 +707,17 @@ Expected<std::vector<char>> compressSectioned(
     if (reusableUnit.has_value()) {
       appended = builder.copyUnit(*reusableBase, reusableUnit.value());
       i += reusableBase->unit(reusableUnit.value()).numSections_;
+      pendingSize = 0;
     } else {
+      if (entryIndependent && pendingSize > 0 &&
+          pendingSize + sections[i].size_ > maxMergedUnitSize) {
+        if (auto ended = builder.endUnit(); !ended.hasValue()) {
+          return ended.error();
+        }
+        pendingSize = 0;
+      }
       appended = builder.addSection(contents[i], sections[i].hash_);
+      pendingSize += sections[i].size_;
       ++i;
     }
     if (!appended.hasValue()) {
@@ -627,8 +736,9 @@ Expected<std::vector<char>> compressWithAutomaticSections(
   if (!sectionSizes.hasValue()) {
     return std::move(sectionSizes).error();
   }
-  return compressSectioned(data, sectionSizes.value(), compressionLevel,
-                           reusableBase);
+  return compressSectioned(
+      data, sectionSizes.value(), compressionLevel, reusableBase,
+      UnitOptions{options.entryIndependentUnits_, options.maxMergedUnitSize_});
 }
 
 // _____________________________________________________________________________
@@ -640,8 +750,9 @@ Expected<std::vector<char>> compressWithAutomaticSections(
   if (!sectionSizes.hasValue()) {
     return std::move(sectionSizes).error();
   }
-  return compressSectioned(data, sectionSizes.value(), compressionLevel,
-                           reusableBase);
+  return compressSectioned(
+      data, sectionSizes.value(), compressionLevel, reusableBase,
+      UnitOptions{options.entryIndependentUnits_, options.maxMergedUnitSize_});
 }
 
 }  // namespace sectioned_zstd

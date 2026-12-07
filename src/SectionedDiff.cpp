@@ -49,8 +49,15 @@ using detail::appendLittleEndian;
 //       for each section of the target in the patch: its size (8 bytes) and
 //       its SHA-256 hash (32 bytes)
 //   the payloads of the patches, in the order of the entries
+// Version 2 is for targets with entry-independent units (see
+// `EntryIndependence.h`). It differs in two ways: each copy consists of
+// complete units of the base, which are also complete units of the target,
+// and each patch consists of complete units of the target: each of its
+// sections has a 41st byte that is 1 iff a unit of the target ends with it
+// (in particular, the last section of a patch).
 constexpr std::array<char, 8> diffMagic{'S', 'Z', 'S', 'T', 'D', 'I', 'F', 'F'};
 constexpr uint64_t diffVersion = 1;
+constexpr uint64_t diffVersionEntryIndependent = 2;
 constexpr size_t headerSize =
     diffMagic.size() + 2 + 4 + sizeof(ContentHash) + 8;
 constexpr size_t copyEntrySize = 1 + 3 * 8;
@@ -73,6 +80,9 @@ struct DiffEntry {
   // view into the diff when parsed).
   std::vector<SectionInfo> sections_;
   ConstBytes payload_;
+  // Only for a patch of version 2: for each of the `sections_`, whether a unit
+  // of the target ends with it.
+  std::vector<bool> endsUnit_;
 
   // The number of sections of the target that the entry produces.
   uint64_t numTargetSections() const {
@@ -84,6 +94,8 @@ struct DiffEntry {
 struct ParsedDiff {
   // The compression level of the target.
   int compressionLevel_ = 0;
+  // True iff the diff has version 2 (its target has entry-independent units).
+  bool entryIndependent_ = false;
   // The fingerprint of the base.
   ContentHash baseFingerprint_{};
   std::vector<DiffEntry> entries_;
@@ -137,6 +149,10 @@ Expected<ParsedDiff> parseDiff(ConstBytes diff, uint64_t maxTargetSize) {
   if (diff.size() < headerSize) {
     return truncatedError();
   }
+  const bool entryIndependent =
+      detail::readLittleEndian<2>(diff.subspan(diffMagic.size())) ==
+      diffVersionEntryIndependent;
+  const size_t sectionSize = patchSectionSize + (entryIndependent ? 1 : 0);
   detail::ByteReader reader{diff.subspan(diffMagic.size() + 2)};
   uint64_t compressionLevel = 0;
   ConstBytes fingerprint;
@@ -146,6 +162,7 @@ Expected<ParsedDiff> parseDiff(ConstBytes diff, uint64_t maxTargetSize) {
             reader.readBytes(sizeof(ContentHash), fingerprint) &&
             reader.read<8>(numEntries));
   ParsedDiff result;
+  result.entryIndependent_ = entryIndependent;
   result.compressionLevel_ =
       static_cast<int32_t>(static_cast<uint32_t>(compressionLevel));
   std::copy(fingerprint.begin(), fingerprint.end(),
@@ -188,7 +205,7 @@ Expected<ParsedDiff> parseDiff(ConstBytes diff, uint64_t maxTargetSize) {
         return truncatedError();
       }
       // Check the number before anything is allocated (it might be huge).
-      if (numSections > reader.remaining() / patchSectionSize) {
+      if (numSections > reader.remaining() / sectionSize) {
         return truncatedError();
       }
       if (numSections == 0) {
@@ -202,9 +219,23 @@ Expected<ParsedDiff> parseDiff(ConstBytes diff, uint64_t maxTargetSize) {
         SZ_ASSERT(reader.read<8>(section.size_) &&
                   reader.readBytes(section.hash_.size(), hash));
         std::copy(hash.begin(), hash.end(), section.hash_.begin());
+        if (entryIndependent) {
+          uint64_t endsUnit = 0;
+          SZ_ASSERT(reader.read<1>(endsUnit));
+          if (endsUnit > 1) {
+            return makeError(ErrorCode::InvalidFormat,
+                             "The diff is corrupted: invalid end of a unit");
+          }
+          entry.endsUnit_.push_back(endsUnit == 1);
+        }
         if (!addAtMost(result.targetSize_, section.size_, maxTargetSize)) {
           return tooLarge;
         }
+      }
+      if (entryIndependent && !entry.endsUnit_.back()) {
+        return makeError(ErrorCode::InvalidFormat,
+                         "The diff is corrupted: a patch that does not end a "
+                         "unit");
       }
     } else {
       return makeError(ErrorCode::InvalidFormat,
@@ -336,6 +367,19 @@ Expected<void> checkBase(const ParsedDiff& diff, const SectionedFrame& base) {
                        "The diff is corrupted: it refers to sections that "
                        "the base does not have");
     }
+    if (diff.entryIndependent_ && entry.kind_ == DiffEntry::Kind::Copy) {
+      const size_t end = entry.firstBaseSection_ + entry.numBaseSections_;
+      const size_t firstUnit =
+          base.unitOfSection(entry.firstBaseSection_).value();
+      const size_t lastUnit = base.unitOfSection(end - 1).value();
+      if (!base.index().entryIndependent_ ||
+          base.firstSectionOfUnit(firstUnit) != entry.firstBaseSection_ ||
+          base.firstSectionOfUnit(lastUnit + 1) != end) {
+        return makeError(ErrorCode::InvalidFormat,
+                         "The diff is corrupted: it copies sections that are "
+                         "not complete entry-independent units of the base");
+      }
+    }
   }
   return {};
 }
@@ -389,13 +433,25 @@ Expected<void> appendCopiedSections(SectionedFrameBuilder& builder,
 // been checked by `checkBase`.
 Expected<std::vector<char>> applyParsedDiff(const ParsedDiff& diff,
                                             const SectionedFrame& base) {
-  SectionedFrameBuilder builder{diff.compressionLevel_};
+  SectionedFrameBuilder builder{diff.compressionLevel_, diff.entryIndependent_};
   DecompressedUnits baseUnits{base};
   // The decompressed patches, which have to stay alive until the builder is
   // finished (the builder only keeps views of them).
   std::vector<UninitializedBuffer> patchedContents;
   for (size_t e = 0; e < diff.entries_.size(); ++e) {
     const auto& entry = diff.entries_[e];
+    if (entry.kind_ == DiffEntry::Kind::Copy && diff.entryIndependent_) {
+      // The copy consists of complete units (checked by `checkBase`).
+      const size_t end = entry.firstBaseSection_ + entry.numBaseSections_;
+      for (size_t i = entry.firstBaseSection_; i < end;) {
+        const size_t u = base.unitOfSection(i).value();
+        if (auto copied = builder.copyUnit(base, u); !copied.hasValue()) {
+          return std::move(copied).error();
+        }
+        i = base.firstSectionOfUnit(u + 1);
+      }
+      continue;
+    }
     if (entry.kind_ == DiffEntry::Kind::Copy) {
       auto copied = appendCopiedSections(
           builder, base, baseUnits, entry.firstBaseSection_,
@@ -431,7 +487,8 @@ Expected<std::vector<char>> applyParsedDiff(const ParsedDiff& diff,
       return patchError;
     }
     uint64_t offset = 0;
-    for (const auto& section : entry.sections_) {
+    for (size_t k = 0; k < entry.sections_.size(); ++k) {
+      const auto& section = entry.sections_[k];
       auto content = ConstBytes{target}.subspan(offset, section.size_);
       offset += section.size_;
       if (hashOfContent(content) != section.hash_) {
@@ -440,6 +497,11 @@ Expected<std::vector<char>> applyParsedDiff(const ParsedDiff& diff,
       if (auto added = builder.addSection(content, section.hash_);
           !added.hasValue()) {
         return std::move(added).error();
+      }
+      if (diff.entryIndependent_ && entry.endsUnit_[k]) {
+        if (auto ended = builder.endUnit(); !ended.hasValue()) {
+          return std::move(ended).error();
+        }
       }
     }
   }
@@ -525,14 +587,155 @@ std::pair<uint64_t, uint64_t> referenceOfPatch(
   return {referenceFirst, referenceEnd - referenceFirst};
 }
 
+// Return the entries of a diff of version 2 (see above) from the `base` to the
+// `target`, which has entry-independent units. The `copies` are the sections
+// of the base with the same content as the sections of the target (see
+// `computeDiff`). A unit of the target is copied iff the base has a unit with
+// the same sections (which requires that the base has entry-independent units
+// as well). The other units are patched, in patches of complete units of at
+// most `options.maxPatchSize_` bytes (or single larger units).
+std::vector<DiffEntry> entriesOfEntryIndependentTarget(
+    const DiffOptions& options, const SectionedFrame& base,
+    const SectionedFrame& target,
+    const std::vector<std::optional<size_t>>& copies) {
+  // The units of the base by their first section.
+  std::map<std::pair<uint64_t, ContentHash>, std::vector<size_t>> baseUnits;
+  if (base.index().entryIndependent_) {
+    for (size_t u = 0; u < base.numUnits(); ++u) {
+      if (base.unit(u).numSections_ > 0) {
+        const auto& first = base.section(base.firstSectionOfUnit(u));
+        baseUnits[{first.size_, first.hash_}].push_back(u);
+      }
+    }
+  }
+  // Return the unit of the base with the same sections as unit `u` of the
+  // target, if any. Prefer `preferred` (the unit after the previously copied
+  // one).
+  auto copyOfUnit =
+      [&base, &target, &baseUnits](
+          size_t u, std::optional<size_t> preferred) -> std::optional<size_t> {
+    const size_t first = target.firstSectionOfUnit(u);
+    const size_t num = target.unit(u).numSections_;
+    if (num == 0) {
+      return std::nullopt;
+    }
+    auto isSame = [&](size_t b) {
+      if (b >= base.numUnits() || base.unit(b).numSections_ != num) {
+        return false;
+      }
+      const size_t baseFirst = base.firstSectionOfUnit(b);
+      for (size_t k = 0; k < num; ++k) {
+        if (base.section(baseFirst + k) != target.section(first + k)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (preferred.has_value() && isSame(preferred.value())) {
+      return preferred;
+    }
+    const auto& section = target.section(first);
+    auto candidates = baseUnits.find({section.size_, section.hash_});
+    if (candidates != baseUnits.end()) {
+      for (size_t b : candidates->second) {
+        if (isSame(b)) {
+          return b;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  const size_t numUnits = target.numUnits();
+  std::vector<std::optional<size_t>> unitCopies(numUnits);
+  // The `copies` of the sections, but only those of the copied units (which
+  // is what `referenceOfPatch` expects around a run of patched units).
+  std::vector<std::optional<size_t>> sectionCopies(copies.size());
+  for (size_t u = 0; u < numUnits; ++u) {
+    std::optional<size_t> preferred;
+    if (u > 0 && unitCopies[u - 1].has_value()) {
+      preferred = unitCopies[u - 1].value() + 1;
+    }
+    unitCopies[u] = copyOfUnit(u, preferred);
+    if (unitCopies[u].has_value()) {
+      const size_t first = target.firstSectionOfUnit(u);
+      const size_t baseFirst = base.firstSectionOfUnit(unitCopies[u].value());
+      for (size_t k = 0; k < target.unit(u).numSections_; ++k) {
+        sectionCopies[first + k] = baseFirst + k;
+      }
+    }
+  }
+  std::vector<DiffEntry> entries;
+  for (size_t u = 0; u < numUnits;) {
+    const size_t first = target.firstSectionOfUnit(u);
+    if (target.unit(u).numSections_ == 0) {
+      // Only the empty unit of an empty frame, which needs no entry.
+      ++u;
+      continue;
+    }
+    if (unitCopies[u].has_value()) {
+      size_t end = u + 1;
+      while (end < numUnits && unitCopies[end].has_value() &&
+             unitCopies[end].value() == unitCopies[end - 1].value() + 1) {
+        ++end;
+      }
+      DiffEntry copy;
+      copy.firstBaseSection_ = base.firstSectionOfUnit(unitCopies[u].value());
+      copy.numBaseSections_ = target.firstSectionOfUnit(end) - first;
+      copy.copiedSize_ = target.sectionBegin(target.firstSectionOfUnit(end)) -
+                         target.sectionBegin(first);
+      entries.push_back(std::move(copy));
+      u = end;
+      continue;
+    }
+    size_t runEnd = u;
+    while (runEnd < numUnits && !unitCopies[runEnd].has_value()) {
+      ++runEnd;
+    }
+    const size_t runFirstSection = first;
+    const size_t runEndSection = target.firstSectionOfUnit(runEnd);
+    for (size_t patchFirst = u; patchFirst < runEnd;) {
+      size_t patchEnd = patchFirst + 1;
+      const uint64_t patchBegin =
+          target.sectionBegin(target.firstSectionOfUnit(patchFirst));
+      while (patchEnd < runEnd &&
+             target.sectionBegin(target.firstSectionOfUnit(patchEnd + 1)) -
+                     patchBegin <=
+                 options.maxPatchSize_) {
+        ++patchEnd;
+      }
+      const size_t firstSection = target.firstSectionOfUnit(patchFirst);
+      const size_t endSection = target.firstSectionOfUnit(patchEnd);
+      DiffEntry patch;
+      patch.kind_ = DiffEntry::Kind::Patch;
+      std::tie(patch.firstBaseSection_, patch.numBaseSections_) =
+          referenceOfPatch(options.maxReferenceSize_, base, target,
+                           sectionCopies, runFirstSection, runEndSection,
+                           firstSection, endSection);
+      for (size_t k = patchFirst; k < patchEnd; ++k) {
+        const size_t unitFirst = target.firstSectionOfUnit(k);
+        for (size_t i = unitFirst; i < target.firstSectionOfUnit(k + 1); ++i) {
+          patch.sections_.push_back(target.section(i));
+          patch.endsUnit_.push_back(i + 1 == target.firstSectionOfUnit(k + 1));
+        }
+      }
+      entries.push_back(std::move(patch));
+      patchFirst = patchEnd;
+    }
+    u = runEnd;
+  }
+  return entries;
+}
+
 }  // namespace
 
 // _____________________________________________________________________________
 bool isSectionedDiff(ConstBytes diff) {
   return diff.size() >= diffMagic.size() + 2 &&
          std::equal(diffMagic.begin(), diffMagic.end(), diff.begin()) &&
-         detail::readLittleEndian<2>(diff.subspan(diffMagic.size())) ==
-             diffVersion;
+         (detail::readLittleEndian<2>(diff.subspan(diffMagic.size())) ==
+              diffVersion ||
+          detail::readLittleEndian<2>(diff.subspan(diffMagic.size())) ==
+              diffVersionEntryIndependent);
 }
 
 // _____________________________________________________________________________
@@ -597,8 +800,13 @@ Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
   // The entries: each run of copies of consecutive sections of the base is a
   // copy, and each maximal run of changed sections is split into patches of
   // at most `options.maxPatchSize_` bytes (or single larger sections).
+  const bool entryIndependent = target->index().entryIndependent_;
   std::vector<DiffEntry> entries;
-  for (size_t i = 0; i < numSections;) {
+  if (entryIndependent) {
+    entries = entriesOfEntryIndependentTarget(options, base.value(),
+                                              target.value(), copies);
+  }
+  for (size_t i = 0; !entryIndependent && i < numSections;) {
     if (copies[i].has_value()) {
       size_t end = i + 1;
       while (end < numSections && copies[end].has_value() &&
@@ -674,7 +882,8 @@ Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
   }
 
   std::vector<char> result{diffMagic.begin(), diffMagic.end()};
-  appendLittleEndian<2>(result, diffVersion);
+  appendLittleEndian<2>(
+      result, entryIndependent ? diffVersionEntryIndependent : diffVersion);
   appendLittleEndian<4>(
       result, static_cast<uint32_t>(target->index().compressionLevel_));
   const auto fingerprint = fingerprintOfSections(base.value());
@@ -691,9 +900,13 @@ Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
     }
     appendLittleEndian<8>(result, entry.sections_.size());
     appendLittleEndian<8>(result, payloads[patchIndex++].size());
-    for (const auto& section : entry.sections_) {
+    for (size_t k = 0; k < entry.sections_.size(); ++k) {
+      const auto& section = entry.sections_[k];
       appendLittleEndian<8>(result, section.size_);
       result.insert(result.end(), section.hash_.begin(), section.hash_.end());
+      if (entryIndependent) {
+        appendLittleEndian<1>(result, entry.endsUnit_[k] ? 1 : 0);
+      }
     }
   }
   for (const auto& payload : payloads) {
@@ -787,6 +1000,10 @@ Expected<DiffApplicationCost> costOfApplyingDiff(ConstBytes compressedBase,
       for (const auto& section : entry.sections_) {
         cost.compressedTargetBytes_ += section.size_;
       }
+      continue;
+    }
+    if (parsed->entryIndependent_) {
+      cost.copiedTargetBytes_ += entry.copiedSize_;
       continue;
     }
     // The same decisions as in `appendCopiedSections`.

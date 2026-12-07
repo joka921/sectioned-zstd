@@ -63,6 +63,18 @@ struct ChunkingOptions {
   // about 1.5 % for the data in the measurements in `README.md`; for text,
   // 16 KiB already costs about 8 %, for binary data about 1-2 %.
   uint64_t averageSectionSize_ = 64 * 1024;
+  // If true, the frame consists of ENTRY-INDEPENDENT units (version 2, see
+  // `EntryIndependence.h`): a section can then end anywhere, so the sections
+  // are chosen by the rolling hash alone (and their sizes follow the average
+  // size closely), and each section is a unit of its own (see
+  // `maxMergedUnitSize_`).
+  bool entryIndependentUnits_ = false;
+  // Only for `entryIndependentUnits_`, and only if a reusable base is given
+  // (see `compressSectioned`): consecutive sections that cannot be copied
+  // from the base are MERGED into units of at most this size, so that
+  // applying a diff with many neighboring changed sections compresses them in
+  // a single call. 0 disables the merging.
+  uint64_t maxMergedUnitSize_ = 256 * 1024;
 };
 
 // The parameters of the chunking algorithm (see above). They are derived from
@@ -79,6 +91,9 @@ struct ChunkingParameters {
   // The three repetitions start at most this many bytes before the end of a
   // section (see above).
   uint64_t maxTail_;
+  // If true, a section can end anywhere (see
+  // `ChunkingOptions::entryIndependentUnits_`).
+  bool anyEnd_ = false;
 };
 
 // Return the `ChunkingParameters` for the `options`, or an error if the

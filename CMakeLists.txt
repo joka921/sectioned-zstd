@@ -55,6 +55,7 @@ endif ()
 add_library(sectioned_zstd
     src/Chunking.cpp
     src/ContentHash.cpp
+    src/EntryIndependence.cpp
     src/FrameBlocks.cpp
     src/FrameHeader.cpp
     src/HandWrittenBlocks.cpp

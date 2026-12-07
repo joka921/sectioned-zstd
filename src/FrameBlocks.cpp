@@ -6,10 +6,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// For the buffer-less streaming API (`ZSTD_decompressContinue`), which is
+// part of the experimental API of ZSTD, but has been stable since ZSTD 1.0.
+#define ZSTD_STATIC_LINKING_ONLY
 #include "sectioned_zstd/FrameBlocks.h"
 
 #include <zstd.h>
 
+#include <memory>
 #include <string>
 
 #include "sectioned_zstd/FrameHeader.h"
@@ -183,27 +187,66 @@ Expected<void> SingleSegmentFrame::decompressBlocks(ConstBytes blocks,
                  " bytes is too small for " + std::to_string(contentSize) +
                  " bytes of decompressed content"};
   }
-  // The stable API of ZSTD can only decompress complete frames, so wrap the
-  // blocks in a new single segment frame, and make sure that their last block
-  // has the last-block flag (it may have been cleared to concatenate the
-  // blocks with other blocks).
-  std::vector<char> frame;
-  frame.reserve(headerSize + blocks.size());
-  appendHeader(frame, contentSize);
-  frame.insert(frame.end(), blocks.begin(), blocks.end());
-  SZ_ASSERT(setLastBlockFlag(MutableBytes{frame}.subspan(headerSize),
-                             lastHeader.value(), true)
-                .hasValue());
-  // The content size in the header lets ZSTD detect blocks that decode to too
-  // many or too few bytes.
-  const size_t size =
-      ZSTD_decompress(out.data(), contentSize, frame.data(), frame.size());
-  if (ZSTD_isError(size)) {
-    return Error{std::string{"Decompressing ZSTD blocks failed: "} +
-                 ZSTD_getErrorName(size)};
+  // Decompress the blocks IN PLACE with the buffer-less streaming API of ZSTD:
+  // first a new frame header, then the blocks directly from `blocks`. This
+  // avoids copying the blocks, and it does not depend on the last-block flag
+  // of their last block (it may have been cleared to concatenate the blocks
+  // with other blocks), because the decompression simply stops after the
+  // last block.
+  thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context{
+      ZSTD_createDCtx(), &ZSTD_freeDCtx};
+  if (context == nullptr) {
+    return Error{"Could not create a ZSTD decompression context",
+                 ErrorCode::ZstdFailure};
   }
-  if (size != contentSize) {
-    return Error{"ZSTD blocks decoded to " + std::to_string(size) +
+  const Error corrupted{
+      "Decompressing ZSTD blocks failed: the blocks are "
+      "corrupted"};
+  // Feed exactly the bytes that ZSTD asks for next from the front of `input`
+  // (and remove them), and add the number of decompressed bytes to
+  // `numDecompressed`. Return an error if the input is corrupted.
+  uint64_t numDecompressed = 0;
+  auto feed = [&out, &numDecompressed, contentSize,
+               &corrupted](ConstBytes& input) -> Expected<void> {
+    const size_t next = ZSTD_nextSrcSizeToDecompress(context.get());
+    // ZSTD asks for nothing once the frame is complete (after a block with
+    // the last-block flag).
+    if (next == 0 || next > input.size()) {
+      return corrupted;
+    }
+    const size_t size = ZSTD_decompressContinue(
+        context.get(), out.data() + numDecompressed,
+        contentSize - numDecompressed, input.data(), next);
+    if (ZSTD_isError(size)) {
+      return Error{std::string{"Decompressing ZSTD blocks failed: "} +
+                   ZSTD_getErrorName(size)};
+    }
+    numDecompressed += size;
+    input = input.subspan(next);
+    return {};
+  };
+  if (ZSTD_isError(ZSTD_decompressBegin(context.get()))) {
+    return Error{"Could not initialize a ZSTD decompression context",
+                 ErrorCode::ZstdFailure};
+  }
+  std::vector<char> header;
+  appendHeader(header, contentSize);
+  ConstBytes headerInput{header};
+  while (!headerInput.empty()) {
+    if (auto fed = feed(headerInput); !fed.hasValue()) {
+      return fed;
+    }
+  }
+  // The block structure was validated above, so each block header and block
+  // is fed as a whole (two calls per block).
+  ConstBytes input = blocks;
+  while (!input.empty()) {
+    if (auto fed = feed(input); !fed.hasValue()) {
+      return fed;
+    }
+  }
+  if (numDecompressed != contentSize) {
+    return Error{"ZSTD blocks decoded to " + std::to_string(numDecompressed) +
                  " bytes instead of the expected " +
                  std::to_string(contentSize) + " bytes"};
   }

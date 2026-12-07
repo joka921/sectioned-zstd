@@ -49,7 +49,7 @@ The index content:
 | Size | Field |
 |---|---|
 | 8 | magic bytes `SZSTDIDX` |
-| 2 | version of the index format, currently 1 |
+| 2 | version of the index format: 1, or 2 for entry-independent units (see below) |
 | 8 | number of sections *S* |
 | 8 | number of units *U* |
 | 4 | ZSTD compression level of the units (signed) |
@@ -63,6 +63,14 @@ header is the sum of the section sizes, that the blocks of each unit are
 complete, and that only the last unit ends with the last block of the frame and
 may fail to end in the start state.
 
+**Version 2: entry-independent units.** The index has the same layout, but the
+units are *entry independent* (see
+[`EntryIndependence.h`](../include/sectioned_zstd/EntryIndependence.h)): they
+decode to the same content in every state of the decoder, so they can end
+anywhere and follow each other in any order. Their "ends in the start state"
+byte is always `1`. The frame is still an ordinary ZSTD frame. Units of the
+versions 1 and 2 are never mixed in one frame.
+
 ## Diff
 
 A diff consists of a header, a list of entries, and the payloads of the
@@ -75,7 +83,7 @@ sections.
 | Size | Field |
 |---|---|
 | 8 | magic bytes `SZSTDIFF` |
-| 2 | version of the diff format, currently 1 |
+| 2 | version of the diff format: 1, or 2 if the target has entry-independent units (see below) |
 | 4 | ZSTD compression level of the target (signed), used for the sections that are compressed while applying the diff |
 | 32 | fingerprint of the base: the SHA-256 hash of the sizes (8 bytes each) and SHA-256 hashes of all sections of the base, in order (the same bytes as the per-section part of its index) |
 | 8 | number of entries *E* |
@@ -101,6 +109,15 @@ A patch (33 bytes + 40 bytes per section):
 | 8 | number of sections of the target in the patch *P* (at least 1) |
 | 8 | size of the payload |
 | 40 × *P* | per section of the target: size of its content (8), SHA-256 hash of its content (32) |
+
+**Version 2** (the target has entry-independent units) differs in two ways, so
+that applying the diff reproduces the units of the target exactly:
+
+- Each copy consists of complete units of the base (which must have
+  entry-independent units as well), which are copied as they are.
+- Each patch consists of complete units of the target: each of its sections has
+  a 41st byte that is `1` iff a unit of the target ends with it, which is the
+  case for the last section of each patch.
 
 The payload of a patch is a regular ZSTD frame (with content size and checksum)
 of the concatenated content of its sections, which was compressed with the

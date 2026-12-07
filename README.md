@@ -275,6 +275,51 @@ the requested ones):
 * Check your own data with `evaluate_sections <file>`, and how its sections
   were grouped into units with `sectioned-zstd info`.
 
+## Entry-independent units (version 2)
+
+The units of version 1 must end in the decoder's start state, which needs byte
+repetitions with the periods 8, 4 and 1 near their end. Real data often lacks
+them, so its units grow to 100–250 KB, and each scattered change costs that much
+decompression and compression.
+
+With `ChunkingOptions::entryIndependentUnits_` (or
+`UnitOptions::entryIndependent_` for `compressSectioned`), each unit is instead
+**entry independent**: it decodes to the same content in every decoder state,
+so it can end anywhere and units can be copied in any order. A unit is
+compressed with plain `ZSTD_compress`. Then its first block(s) are
+**transcoded**: matches that use one of the inherited repeat offsets `{1, 4,
+8}` get explicit offsets, until the repeat-offset history no longer depends on
+the entry state (see
+[`EntryIndependence.h`](include/sectioned_zstd/EntryIndependence.h)). The
+literals and the sequences stay the same, so the compressed size equals that
+of `ZSTD_compress` for the same unit (within a few bytes).
+
+Consequently:
+
+* Sections can be small (16–32 KiB): a change costs one small unit, not a large
+  one.
+* With a reusable base, consecutive changed sections are **merged** into a
+  single unit of at most `maxMergedUnitSize_` bytes, so that many neighboring
+  changes are compressed in one call.
+* Units are decompressed **in place**, from the frame itself, without copying
+  them behind a new frame header (`ZSTD_decompressContinue`).
+* A diff to such a frame (diff version 2) copies complete units and records the
+  unit boundaries of its patches, so that applying it reproduces the target
+  exactly.
+
+Measured on a real 6.4 MB QLever blob at level 1, with random 8-byte edits. The
+"apply" column gives the time to apply the diff:
+
+| | size vs. `ZSTD_compress` | apply, 1 edit | 10 edits | 50 edits |
+|---|---|---|---|---|
+| version 1, 64 KiB sections | ±0.0 % | 5.4 ms | 8.1 ms | 15.5 ms |
+| version 2, 32 KiB sections | −0.2 % | 0.23 ms | 1.8 ms | 8.1 ms |
+| version 2, 16 KiB sections | +1.2 % | 0.24 ms | 0.9 ms | 4.3 ms |
+| version 2, 8 KiB sections | +2.7 % | 0.15 ms | 0.7 ms | 2.6 ms |
+
+Applying an ordinary `--patch-from` diff to the whole blob (decompress, patch,
+compress) takes 12.7 ms.
+
 ## Limitations
 
 * **A section can only be copied on its own if its data allows it.** To make

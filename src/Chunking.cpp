@@ -169,6 +169,20 @@ class SectionEndFinder {
     }
     const uint64_t maxEnd = std::min(size, begin + parameters_.maxSize_);
     const uint64_t minEnd = begin + parameters_.minSize_;
+    if (parameters_.anyEnd_) {
+      // The first candidate of the hash after the minimum size (the hash only
+      // depends on the last 64 bytes).
+      const auto* bytes = reinterpret_cast<const unsigned char*>(data_.data());
+      uint64_t hash = 0;
+      const uint64_t from = minEnd > begin + 64 ? minEnd - 64 : begin;
+      for (uint64_t j = from; j < maxEnd; ++j) {
+        hash = (hash << 1) + gearTable[bytes[j]];
+        if (j + 1 >= minEnd && hash <= threshold_) {
+          return j + 1;
+        }
+      }
+      return maxEnd;
+    }
     RepetitionTracker tracker{data_, begin};
     uint64_t hash = 0;
     // The first candidate of the hash, and the last position where the section
@@ -261,6 +275,7 @@ Expected<ChunkingParameters> chunkingParameters(
   parameters.candidateDistance_ = average - average / 4;
   parameters.maxSize_ = average * 4;
   parameters.maxTail_ = std::min<uint64_t>(average / 64, 256);
+  parameters.anyEnd_ = options.entryIndependentUnits_;
   return parameters;
 }
 
@@ -285,7 +300,7 @@ Expected<std::vector<uint64_t>> chooseSectionSizes(
     begin += section.size_;
     // Only the last unit of a frame may fail to end in the start state, so
     // the end of the data needs no possible end.
-    if (begin < data.size()) {
+    if (begin < data.size() && !parameters.anyEnd_) {
       snapLastSectionToPossibleEnd(result, content, parameters);
     }
   }
