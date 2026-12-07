@@ -53,6 +53,13 @@
 // the same content and the same sections (which is verified), but its
 // compressed bytes may differ.
 //
+// The base may also be an ORDINARY ZSTD frame (without an index, for example
+// written by `ZSTD_compress`), which is then treated as a sectioned frame with
+// a single section (see `SectionedFrame::fromOrdinaryFrame`). This allows to
+// switch existing ZSTD files to sectioned frames with a diff: all sections of
+// the target are then patches relative to the content of the ordinary frame,
+// which is decompressed by `computeDiff` and by `applyDiff`.
+//
 // The file format of a diff is described in `docs/format.md`.
 namespace sectioned_zstd {
 
@@ -79,17 +86,19 @@ struct DiffOptions {
   uint64_t maxReferenceSize_ = uint64_t{64} << 20;
 };
 
-// Compute the diff that turns the sectioned frame `compressedBase` into the
-// sectioned frame `compressedTarget` (see above). The sections of the target
-// that also occur in the base are copies, all others are patches: each run of
+// Compute the diff that turns the sectioned (or ordinary, see above) frame
+// `compressedBase` into the sectioned frame `compressedTarget` (see above).
+// The sections of the target that also occur in the base are copies, all
+// others are patches: each run of
 // consecutive changed sections is split into patches of at most
 // `options.maxPatchSize_` bytes, whose reference is the sections of the base
 // between the copies before and after the run (where the content of the run
 // most likely comes from): the corresponding sections if this gap has as many
 // sections as the run, otherwise the whole gap, or if it is larger than
 // `options.maxReferenceSize_`, the part of it at the same relative position.
-// Return an error if one of the frames is not a valid sectioned frame, or if
-// ZSTD fails. This decompresses the patched sections of the target and their
+// Return an error if the base is neither a valid sectioned frame nor a valid
+// ordinary frame, if the target is not a valid sectioned frame, or if ZSTD
+// fails. This decompresses the patched sections of the target and their
 // references in the base, and compresses the patches at a high level, so it is
 // much more expensive than applying the diff.
 Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
@@ -102,12 +111,14 @@ Expected<std::vector<char>> computeDiff(
     ConstBytes compressedBase, ConstBytes compressedTarget,
     int patchCompressionLevel = defaultPatchCompressionLevel);
 
-// Apply the `diff` to the sectioned frame `compressedBase` and return the
-// sectioned target frame (see above). Return an error if the `diff` is invalid
-// or corrupted (`InvalidFormat`), if it does not belong to the
-// `compressedBase` (`WrongBase`), if the `compressedBase` is not a valid
-// sectioned frame or corrupted (`InvalidFormat`), if the target would be larger
-// than `maxTargetSize` (`LimitExceeded`), or if ZSTD fails (`ZstdFailure`).
+// Apply the `diff` to the sectioned (or ordinary, see above) frame
+// `compressedBase` and return the sectioned target frame (see above). Return
+// an error if the `diff` is invalid or corrupted (`InvalidFormat`), if it does
+// not belong to the `compressedBase`, or if the `compressedBase` is neither a
+// valid sectioned frame nor a valid ordinary frame (`WrongBase`), if the
+// `compressedBase` is corrupted (`InvalidFormat` or `ZstdFailure`), if the
+// target would be larger than `maxTargetSize` (`LimitExceeded`), or if ZSTD
+// fails (`ZstdFailure`).
 Expected<std::vector<char>> applyDiff(
     ConstBytes compressedBase, ConstBytes diff,
     uint64_t maxTargetSize = std::numeric_limits<uint64_t>::max());

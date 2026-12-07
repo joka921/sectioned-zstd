@@ -139,6 +139,15 @@ long-distance matching, here 13–63 s), which is fine for a producer that does 
 once per version. With large changed sections, as here, use automatic sections
 (below) to make both cheaper.
 
+## Switching existing ZSTD files
+
+The base of a diff may also be an ordinary ZSTD frame (for example, written by
+`ZSTD_compress` or the `zstd` tool). It is treated as a single section, so the
+first diff to a sectioned frame patches everything relative to it (and has to
+decompress it, also when it is applied). Consumers of existing ZSTD files can
+thus switch to sectioned frames with an ordinary diff, and all later diffs copy
+the unchanged sections.
+
 ## Automatic sections
 
 With `compressWithAutomaticSections` (or `sectioned-zstd compress --auto`), the

@@ -8,12 +8,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "TestHelpers.h"
+#include "sectioned_zstd/ContentHash.h"
+#include "sectioned_zstd/FrameHeader.h"
 #include "sectioned_zstd/SectionedDiff.h"
 #include "sectioned_zstd/SectionedFrame.h"
+#include "sectioned_zstd/SkippableFrame.h"
 #include "sectioned_zstd/detail/LittleEndian.h"
 
 using namespace sectioned_zstd;
@@ -220,14 +225,20 @@ TEST(SectionedDiff, errors) {
   const size_t patch3 = copy2 + copyEntrySize;
   const size_t payloads = patch3 + patchEntrySize + patchSectionSize;
 
-  // A wrong base: another sectioned frame, or a frame that is not sectioned.
+  // A wrong base: another sectioned frame, an ordinary frame with the same
+  // content (which is a single section, see `ordinaryBase` below), or no ZSTD
+  // frame at all.
   auto otherBase = sectionedFrame({binaryLike(1000, 7), binaryLike(1000, 8)});
   EXPECT_TRUE(isError(applyDiff(otherBase, diff), ErrorCode::WrongBase,
                       "fingerprint of the base"));
   auto plain = compress(concat(frames.baseParts_));
-  EXPECT_TRUE(isError(applyDiff(plain, diff), ErrorCode::WrongBase, "not one"));
-  EXPECT_TRUE(isError(computeDiff(plain, frames.target_),
-                      ErrorCode::InvalidArgument, "base is not"));
+  EXPECT_TRUE(isError(applyDiff(plain, diff), ErrorCode::WrongBase,
+                      "fingerprint of the base"));
+  const Bytes garbage(100, 'x');
+  EXPECT_TRUE(
+      isError(applyDiff(garbage, diff), ErrorCode::WrongBase, "neither"));
+  EXPECT_TRUE(isError(computeDiff(garbage, frames.target_),
+                      ErrorCode::InvalidArgument, "base is neither"));
   EXPECT_TRUE(isError(computeDiff(frames.base_, plain),
                       ErrorCode::InvalidArgument, "target is not"));
   auto wrongFingerprint = diff;
@@ -320,4 +331,75 @@ TEST(SectionedDiff, corruptedBase) {
   }
   ASSERT_TRUE(hasValue(SectionedFrame::read(corrupted)));
   EXPECT_TRUE(isError(applyDiff(corrupted, diff)));
+}
+
+// An ordinary ZSTD frame (with or without a checksum, and with trailing
+// skippable frames) can be the base of a diff, as a single section. The diff
+// then patches all sections of the target relative to it.
+TEST(SectionedDiff, ordinaryBase) {
+  BaseAndTarget frames;
+  const auto content = concat(frames.baseParts_);
+  for (const auto& ordinary :
+       {compress(content), compressWithChecksum(content)}) {
+    auto view = SectionedFrame::fromOrdinaryFrame(ordinary);
+    ASSERT_TRUE(hasValue(view));
+    EXPECT_EQ(view->numSections(), 1u);
+    EXPECT_EQ(view->numUnits(), 1u);
+    EXPECT_EQ(view->section(0).size_, content.size());
+    EXPECT_EQ(view->section(0).hash_, hashOfContent(content));
+    EXPECT_FALSE(view->unit(0).endsInStartState_);
+    auto decompressed = view->decompressSection(0);
+    ASSERT_TRUE(hasValue(decompressed));
+    EXPECT_TRUE(std::equal(decompressed->begin(), decompressed->end(),
+                           content.begin(), content.end()));
+
+    auto diff = diffOrFail(ordinary, frames.target_);
+    auto summary = describeDiff(diff).value();
+    EXPECT_EQ(summary.numCopiedSections_, 0u);
+    // The changed and the unchanged sections are patched relative to the whole
+    // base, which costs little more than the diff from the sectioned base.
+    EXPECT_LT(diff.size(),
+              diffOrFail(frames.base_, frames.target_).size() + 500);
+    auto applied = applyDiff(ordinary, diff);
+    ASSERT_TRUE(hasValue(applied));
+    EXPECT_EQ(applied.value(), frames.target_);
+    // The diff does not apply to the sectioned frame with the same content.
+    EXPECT_TRUE(isError(applyDiff(frames.base_, diff), ErrorCode::WrongBase,
+                        "fingerprint of the base"));
+  }
+
+  // A trailing skippable frame (that is not an index) is ignored.
+  auto withSkippable = compress(content);
+  ASSERT_TRUE(hasValue(appendTrailingSkippableFrame(
+      withSkippable, SkippableMagicVariant::make<3>(), Bytes(10, 'a'))));
+  auto view = SectionedFrame::readSectionedOrOrdinary(withSkippable);
+  ASSERT_TRUE(hasValue(view));
+  EXPECT_EQ(view->section(0).hash_, hashOfContent(content));
+
+  // `readSectionedOrOrdinary` reads a sectioned frame with its index, and
+  // reports a corrupted index instead of falling back to an ordinary frame.
+  auto sectioned = SectionedFrame::readSectionedOrOrdinary(frames.base_);
+  ASSERT_TRUE(hasValue(sectioned));
+  EXPECT_EQ(sectioned->numSections(), 3u);
+  auto corruptedIndex = frames.base_;
+  const std::string indexMagic = "SZSTDIDX";
+  auto magic = std::search(corruptedIndex.begin(), corruptedIndex.end(),
+                           indexMagic.begin(), indexMagic.end());
+  ASSERT_NE(magic, corruptedIndex.end());
+  *magic ^= 1;
+  EXPECT_TRUE(isError(SectionedFrame::readSectionedOrOrdinary(corruptedIndex),
+                      ErrorCode::InvalidFormat, "magic"));
+
+  // Errors: no ZSTD frame, a truncated frame, a corrupted frame, or a content
+  // size above the limit.
+  EXPECT_TRUE(isError(SectionedFrame::fromOrdinaryFrame(Bytes(100, 'x'))));
+  auto ordinary = compress(content);
+  EXPECT_TRUE(isError(SectionedFrame::fromOrdinaryFrame(
+      ConstBytes{ordinary}.first(ordinary.size() - 10))));
+  // The first block gets the reserved block type 3.
+  auto corruptedFrame = ordinary;
+  corruptedFrame[parseFrameHeader(ordinary).value().headerSize_] |= 0x06;
+  EXPECT_TRUE(isError(SectionedFrame::fromOrdinaryFrame(corruptedFrame)));
+  EXPECT_TRUE(isError(SectionedFrame::fromOrdinaryFrame(ordinary, 1000),
+                      ErrorCode::LimitExceeded));
 }

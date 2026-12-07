@@ -546,11 +546,12 @@ Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
 Expected<std::vector<char>> computeDiff(ConstBytes compressedBase,
                                         ConstBytes compressedTarget,
                                         const DiffOptions& options) {
-  auto base = SectionedFrame::read(compressedBase);
+  auto base = SectionedFrame::readSectionedOrOrdinary(compressedBase);
   if (!base.hasValue()) {
-    return makeError(
-        ErrorCode::InvalidArgument,
-        "The base is not a valid sectioned frame: " + base.error().message_);
+    return makeError(ErrorCode::InvalidArgument,
+                     "The base is neither a valid sectioned frame nor a valid "
+                     "ordinary ZSTD frame: " +
+                         base.error().message_);
   }
   auto target = SectionedFrame::read(compressedTarget);
   if (!target.hasValue()) {
@@ -706,11 +707,12 @@ Expected<std::vector<char>> applyDiff(ConstBytes compressedBase,
   if (!parsed.hasValue()) {
     return std::move(parsed).error();
   }
-  auto base = SectionedFrame::read(compressedBase);
+  auto base = SectionedFrame::readSectionedOrOrdinary(compressedBase);
   if (!base.hasValue()) {
     return makeError(ErrorCode::WrongBase,
                      "A sectioned diff can only be applied to a sectioned "
-                     "frame, but the given base is not one (or corrupted): " +
+                     "frame or an ordinary ZSTD frame, but the given base is "
+                     "neither (or corrupted): " +
                          base.error().message_);
   }
   if (auto checked = checkBase(parsed.value(), base.value());

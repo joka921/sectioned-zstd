@@ -240,6 +240,59 @@ Expected<SectionedFrame> SectionedFrame::read(ConstBytes compressed) {
 }
 
 // _____________________________________________________________________________
+Expected<SectionedFrame> SectionedFrame::fromOrdinaryFrame(
+    ConstBytes compressed, uint64_t maxContentSize) {
+  auto header = parseFrameHeader(compressed);
+  if (!header.hasValue()) {
+    return std::move(header).error();
+  }
+  const size_t frameSize =
+      ZSTD_findFrameCompressedSize(compressed.data(), compressed.size());
+  const size_t checksumSize = header->hasChecksum_ ? 4 : 0;
+  if (ZSTD_isError(frameSize) ||
+      frameSize < header->headerSize_ + checksumSize) {
+    return Error{"The data does not start with a complete ZSTD frame"};
+  }
+  auto frame = compressed.first(frameSize);
+  // This checks the content size and decompresses the whole frame, which also
+  // validates its blocks.
+  auto content = decompressAll(frame, maxContentSize);
+  if (!content.hasValue()) {
+    return std::move(content).error();
+  }
+  auto blocks = frame.subspan(header->headerSize_,
+                              frameSize - header->headerSize_ - checksumSize);
+  auto lastHeader = lastBlockHeaderOffset(blocks);
+  if (!lastHeader.hasValue()) {
+    return std::move(lastHeader).error();
+  }
+
+  SectionedFrame result;
+  result.compressed_ = frame;
+  result.index_.sections_.push_back(
+      SectionInfo{content->size(), hashOfContent(content.value())});
+  result.index_.units_.push_back(UnitInfo{1, blocks.size(), false});
+  // The compression level of an ordinary frame is unknown. It is not needed:
+  // the level of a sectioned frame is only used for the target of a diff.
+  result.index_.compressionLevel_ = 0;
+  result.sectionBegins_ = {0, content->size()};
+  result.unitBegins_ = {header->headerSize_,
+                        header->headerSize_ + blocks.size()};
+  result.unitFirstSections_ = {0, 1};
+  result.unitLastBlockHeaders_ = {lastHeader.value()};
+  return result;
+}
+
+// _____________________________________________________________________________
+Expected<SectionedFrame> SectionedFrame::readSectionedOrOrdinary(
+    ConstBytes compressed, uint64_t maxContentSize) {
+  if (readTrailingSkippableFrame(compressed, indexMagicVariant).hasValue()) {
+    return read(compressed);
+  }
+  return fromOrdinaryFrame(compressed, maxContentSize);
+}
+
+// _____________________________________________________________________________
 Expected<size_t> SectionedFrame::unitOfSection(size_t i) const {
   if (i >= numSections()) {
     return Error{"Section " + std::to_string(i) +
@@ -581,7 +634,8 @@ Expected<std::vector<char>> compressWithAutomaticSections(
 // _____________________________________________________________________________
 Expected<std::vector<char>> compressWithAutomaticSections(
     ConstBytes data, const ChunkingOptions& options, int compressionLevel,
-    const SectionedFrame* reusableBase, Span<const FixedSection> fixedSections) {
+    const SectionedFrame* reusableBase,
+    Span<const FixedSection> fixedSections) {
   auto sectionSizes = chooseSectionSizes(data, options, fixedSections);
   if (!sectionSizes.hasValue()) {
     return std::move(sectionSizes).error();

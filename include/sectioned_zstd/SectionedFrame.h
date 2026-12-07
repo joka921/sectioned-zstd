@@ -117,6 +117,26 @@ class SectionedFrame {
   // (for example, an ordinary ZSTD frame without an index).
   static Expected<SectionedFrame> read(ConstBytes compressed);
 
+  // Return a view of an ORDINARY ZSTD frame `compressed` (for example, one
+  // written by `ZSTD_compress`, optionally followed by skippable frames, which
+  // are ignored) as a sectioned frame with a single section and a single unit
+  // that does not end in the start state. This allows a diff from an ordinary
+  // frame to a sectioned frame (see `SectionedDiff.h`), for example to switch
+  // existing ZSTD files to sectioned frames with a diff. The frame has to store
+  // its content size, which must be at most `maxContentSize`. Unlike `read`,
+  // this decompresses the whole frame (to compute the hash of its content).
+  // Return an error if `compressed` does not start with a valid ZSTD frame, if
+  // its content size is unknown or too large, or if it is corrupted.
+  static Expected<SectionedFrame> fromOrdinaryFrame(
+      ConstBytes compressed, uint64_t maxContentSize = UINT64_MAX);
+
+  // Return `read(compressed)` if `compressed` ends with the index of a
+  // sectioned frame, else `fromOrdinaryFrame(compressed, maxContentSize)`.
+  // A sectioned frame with a corrupted index is thus reported as an error, and
+  // not silently treated as an ordinary frame.
+  static Expected<SectionedFrame> readSectionedOrOrdinary(
+      ConstBytes compressed, uint64_t maxContentSize = UINT64_MAX);
+
   const SectionIndex& index() const { return index_; }
   size_t numSections() const { return index_.sections_.size(); }
   size_t numUnits() const { return index_.units_.size(); }
