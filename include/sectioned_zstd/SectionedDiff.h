@@ -145,6 +145,37 @@ struct DiffSummary {
 // Return the `DiffSummary` of the `diff`, or an error if it is invalid.
 Expected<DiffSummary> describeDiff(ConstBytes diff);
 
+// The work of applying a diff to its base (see `costOfApplyingDiff`). All sizes
+// are decompressed sizes in bytes.
+struct DiffApplicationCost {
+  // The size of the content of the base and of the target.
+  uint64_t baseSize_ = 0;
+  uint64_t targetSize_ = 0;
+  // The total size of the units of the base that have to be decompressed: the
+  // units that contain the references of the patches, and the units of copied
+  // sections that cannot be copied as complete units.
+  uint64_t decompressedBaseBytes_ = 0;
+  // The size of the sections of the target that are copied as complete units
+  // (neither decompressed nor compressed).
+  uint64_t copiedTargetBytes_ = 0;
+  // The size of the sections of the target that have to be compressed: the
+  // patched sections, and the copied sections that cannot be copied as
+  // complete units.
+  uint64_t compressedTargetBytes_ = 0;
+
+  // Return a one-line human-readable description.
+  std::string toString() const;
+};
+
+// Return the `DiffApplicationCost` of applying the `diff` to the
+// `compressedBase` (without applying it, nothing is decompressed). Return an
+// error like `applyDiff` if the `diff` is invalid or does not belong to the
+// `compressedBase`. In rare cases (a copied unit after a section that could
+// not end in the start state, see `SectionedFrameBuilder::copyUnit`),
+// `applyDiff` decompresses and compresses a little more than reported.
+Expected<DiffApplicationCost> costOfApplyingDiff(ConstBytes compressedBase,
+                                                 ConstBytes diff);
+
 }  // namespace sectioned_zstd
 
 #endif  // SECTIONED_ZSTD_SECTIONEDDIFF_H

@@ -403,3 +403,41 @@ TEST(SectionedDiff, ordinaryBase) {
   EXPECT_TRUE(isError(SectionedFrame::fromOrdinaryFrame(ordinary, 1000),
                       ErrorCode::LimitExceeded));
 }
+
+// The cost of applying a diff: the unchanged sections are copied, the changed
+// ones are compressed, and only the references in the base are decompressed.
+TEST(SectionedDiff, costOfApplyingDiff) {
+  BaseAndTarget frames;
+  auto diff = diffOrFail(frames.base_, frames.target_);
+  auto cost = costOfApplyingDiff(frames.base_, diff);
+  ASSERT_TRUE(hasValue(cost));
+  const auto& base = frames.baseParts_;
+  const auto& target = frames.targetParts_;
+  EXPECT_EQ(cost->baseSize_, concat(base).size());
+  EXPECT_EQ(cost->targetSize_, concat(target).size());
+  // Sections 0 and 2 are copied, 1 and 3 are compressed.
+  EXPECT_EQ(cost->copiedTargetBytes_, target[0].size() + target[2].size());
+  EXPECT_EQ(cost->compressedTargetBytes_, target[1].size() + target[3].size());
+  // The patch of section 1 refers to the base section 1 (the gap between the
+  // copies), the new section 3 has no reference.
+  EXPECT_EQ(cost->decompressedBaseBytes_, base[1].size());
+  EXPECT_NE(cost->toString().find("decompresses 50000 of"), std::string::npos)
+      << cost->toString();
+
+  // From an ordinary base, the whole base is decompressed, nothing is copied.
+  auto ordinary = compress(concat(base));
+  auto ordinaryCost =
+      costOfApplyingDiff(ordinary, diffOrFail(ordinary, frames.target_));
+  ASSERT_TRUE(hasValue(ordinaryCost));
+  EXPECT_EQ(ordinaryCost->decompressedBaseBytes_, concat(base).size());
+  EXPECT_EQ(ordinaryCost->copiedTargetBytes_, 0u);
+  EXPECT_EQ(ordinaryCost->compressedTargetBytes_, concat(target).size());
+
+  // The errors of `applyDiff`.
+  EXPECT_TRUE(isError(costOfApplyingDiff(frames.target_, diff),
+                      ErrorCode::WrongBase, "fingerprint"));
+  EXPECT_TRUE(isError(costOfApplyingDiff(Bytes(100, 'x'), diff),
+                      ErrorCode::WrongBase, "neither"));
+  EXPECT_TRUE(isError(costOfApplyingDiff(frames.base_, Bytes(5, 'x')),
+                      ErrorCode::InvalidFormat));
+}

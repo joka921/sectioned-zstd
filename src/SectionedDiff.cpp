@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -742,6 +744,91 @@ Expected<DiffSummary> describeDiff(ConstBytes diff) {
     }
   }
   return summary;
+}
+
+// _____________________________________________________________________________
+Expected<DiffApplicationCost> costOfApplyingDiff(ConstBytes compressedBase,
+                                                 ConstBytes diff) {
+  auto parsed = parseDiff(diff, std::numeric_limits<uint64_t>::max());
+  if (!parsed.hasValue()) {
+    return std::move(parsed).error();
+  }
+  auto base = SectionedFrame::readSectionedOrOrdinary(compressedBase);
+  if (!base.hasValue()) {
+    return makeError(ErrorCode::WrongBase,
+                     "The base is neither a valid sectioned frame nor a valid "
+                     "ordinary ZSTD frame: " +
+                         base.error().message_);
+  }
+  if (auto checked = checkBase(parsed.value(), base.value());
+      !checked.hasValue()) {
+    return std::move(checked).error();
+  }
+  const SectionedFrame& frame = base.value();
+  DiffApplicationCost cost;
+  cost.baseSize_ = frame.sectionBegin(frame.numSections());
+  cost.targetSize_ = parsed->targetSize_;
+  std::set<size_t> decompressedUnits;
+  // Mark the units of the sections `[first, end)` of the base as decompressed.
+  auto decompress = [&frame, &decompressedUnits](size_t first, size_t end) {
+    for (size_t i = first; i < end;) {
+      const size_t u = frame.unitOfSection(i).value();
+      decompressedUnits.insert(u);
+      i = frame.firstSectionOfUnit(u + 1);
+    }
+  };
+  const auto& entries = parsed->entries_;
+  for (size_t e = 0; e < entries.size(); ++e) {
+    const auto& entry = entries[e];
+    const size_t first = entry.firstBaseSection_;
+    const size_t end = first + entry.numBaseSections_;
+    if (entry.kind_ == DiffEntry::Kind::Patch) {
+      decompress(first, end);
+      for (const auto& section : entry.sections_) {
+        cost.compressedTargetBytes_ += section.size_;
+      }
+      continue;
+    }
+    // The same decisions as in `appendCopiedSections`.
+    const bool isEndOfTarget = e + 1 == entries.size();
+    for (size_t i = first; i < end;) {
+      const size_t u = frame.unitOfSection(i).value();
+      const size_t unitEnd = frame.firstSectionOfUnit(u + 1);
+      if (frame.firstSectionOfUnit(u) == i && unitEnd <= end &&
+          (frame.unit(u).endsInStartState_ ||
+           (isEndOfTarget && unitEnd == end))) {
+        cost.copiedTargetBytes_ +=
+            frame.sectionBegin(unitEnd) - frame.sectionBegin(i);
+        i = unitEnd;
+        continue;
+      }
+      decompress(i, i + 1);
+      cost.compressedTargetBytes_ += frame.section(i).size_;
+      ++i;
+    }
+  }
+  for (size_t u : decompressedUnits) {
+    cost.decompressedBaseBytes_ +=
+        frame.sectionBegin(frame.firstSectionOfUnit(u + 1)) -
+        frame.sectionBegin(frame.firstSectionOfUnit(u));
+  }
+  return cost;
+}
+
+// _____________________________________________________________________________
+std::string DiffApplicationCost::toString() const {
+  auto percent = [](uint64_t part, uint64_t whole) {
+    return std::to_string(whole == 0 ? 0 : (part * 1000 / whole + 5) / 10) +
+           " %";
+  };
+  return "Applying the diff decompresses " +
+         std::to_string(decompressedBaseBytes_) + " of " +
+         std::to_string(baseSize_) + " bytes of the base (" +
+         percent(decompressedBaseBytes_, baseSize_) + "), compresses " +
+         std::to_string(compressedTargetBytes_) + " and copies " +
+         std::to_string(copiedTargetBytes_) + " of " +
+         std::to_string(targetSize_) + " bytes of the target (" +
+         percent(compressedTargetBytes_, targetSize_) + " compressed)";
 }
 
 // _____________________________________________________________________________
